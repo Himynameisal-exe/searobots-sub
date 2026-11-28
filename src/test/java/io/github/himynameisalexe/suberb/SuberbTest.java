@@ -1,4 +1,4 @@
-package com.example.mysub;
+package io.github.himynameisalexe.suberb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -33,7 +33,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * Local test harness for developing and verifying your submarine before entering the league.
  */
-class StarterSubmarineTest {
+class SuberbTest {
 
 	/**
 	 * Verifies that src/main/java compiles cleanly using bare javac (--release 25 -proc:none)
@@ -87,7 +87,7 @@ class StarterSubmarineTest {
 		var survived = new AtomicBoolean(true);
 		var finalHp = new AtomicInteger();
 
-		sim.run(world, List.of(new StarterSubmarine()), List.of(VehicleConfig.submarine()), new SimulationListener() {
+		sim.run(world, List.of(new Suberb()), List.of(VehicleConfig.submarine()), new SimulationListener() {
 			@Override
 			public void onTick(long tick, List<SubmarineSnapshot> subs, List<TorpedoSnapshot> torps) {
 				var self = subs.getFirst();
@@ -104,12 +104,12 @@ class StarterSubmarineTest {
 		});
 
 		assertEquals("", sim.forfeitReason(0), "Controller should not trigger league guardrails");
-		assertTrue(survived.get(), "StarterSubmarine should survive solo patrol (final HP=" + finalHp.get() + ")");
+		assertTrue(survived.get(), "Suberb should survive solo patrol (final HP=" + finalHp.get() + ")");
 	}
 
 	/**
 	 * Runs a quick combat match against DefaultAttackSub and writes a replay to
-	 * target/replays/starter-vs-default.srl so you can inspect it in the 3D viewer.
+	 * target/replays/suberb-vs-default.srl so you can inspect it in the 3D viewer.
 	 */
 	@Test
 	void runsCombatMatchAndRecordsReplay() throws Exception {
@@ -122,7 +122,7 @@ class StarterSubmarineTest {
 		sim.setControllerLimits(ControllerLimits.leagueDefaults());
 		sim.setTicksAfterDecision(10 * 50); // 10 s aftermath for replay viewing
 
-		Path replayPath = Path.of("target", "replays", "starter-vs-default.srl");
+		Path replayPath = Path.of("target", "replays", "suberb-vs-default.srl");
 		var frames = new AtomicInteger();
 		var counter = new SimulationListener() {
 			@Override
@@ -136,12 +136,12 @@ class StarterSubmarineTest {
 		};
 
 		try (var writer = new ReplayWriter(config, world.spawnPoints(), replayPath)) {
-			sim.run(world, List.of(new StarterSubmarine(), new DefaultAttackSub()),
+			sim.run(world, List.of(new Suberb(), new DefaultAttackSub()),
 					List.of(VehicleConfig.submarine(), VehicleConfig.submarine()),
 					SimulationListeners.composite(counter, writer));
 		}
 
-		assertEquals("", sim.forfeitReason(0), "StarterSubmarine must not violate league guardrails");
+		assertEquals("", sim.forfeitReason(0), "Suberb must not violate league guardrails");
 		assertTrue(frames.get() > 100, "Expected simulation to run");
 		assertTrue(Files.isRegularFile(replayPath) && Files.size(replayPath) > 0,
 				"Expected replay written to " + replayPath);

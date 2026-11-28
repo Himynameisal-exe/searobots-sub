@@ -5,11 +5,11 @@
                              https://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
 
-    <groupId>com.example.mysub</groupId>
-    <artifactId>my-searobots-sub</artifactId>
+    <groupId>io.github.himynameisalexe.suberb</groupId>
+    <artifactId>suberb</artifactId>
     <version>0.1.0-SNAPSHOT</version>
-    <name>My SeaRobots Submarine</name>
-    <description>Starter template for a SeaRobots League autonomous submarine</description>
+    <name>Suberb</name>
+    <description>Suberb - an autonomous SeaRobots League submarine</description>
 
     <!--
         IMPORTANT — SECURITY & LEAGUE COMPILATION NOTE:
@@ -32,7 +32,7 @@
         <junit.version>5.11.4</junit.version>
 
         <!-- Your SubmarineController entry point (update this once when you rename your class) -->
-        <sub.class>com.example.mysub.StarterSubmarine</sub.class>
+        <sub.class>io.github.himynameisalexe.suberb.Suberb</sub.class>
 
         <!-- Overridable defaults for -Pwatch, -Pmatch33, -Preplay, -Pcheck, -Pmanifest -->
         <opponent>claude</opponent>
@@ -42,10 +42,10 @@
         <threads>4</threads>
         <combatMinutes>120</combatMinutes>
         <extraCp></extraCp>
-        <replay>target/replays/starter-vs-default.srl</replay>
+        <replay>target/replays/suberb-vs-default.srl</replay>
         <!-- SPDX id of your LICENSE file, used by -Pmanifest (the template ships BSD-3-Clause) -->
         <license>BSD-3-Clause</license>
-        <sub.description>Simple, readable starter submarine for SeaRobots League.</sub.description>
+        <sub.description>Suberb - an autonomous SeaRobots submarine.</sub.description>
     </properties>
 
     <dependencies>

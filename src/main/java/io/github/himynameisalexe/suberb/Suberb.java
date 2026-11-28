@@ -1,4 +1,4 @@
-package com.example.mysub;
+package io.github.himynameisalexe.suberb;
 
 import se.hirt.searobots.api.BattleArea;
 import se.hirt.searobots.api.FiringSolution;
@@ -40,7 +40,7 @@ import java.util.Locale;
  * to {@code +1} (climb), throttle {@code -1..+1}, ballast {@code 0.5} = neutral buoyancy.</li>
  * </ul>
  */
-public class StarterSubmarine implements SubmarineController {
+public class Suberb implements SubmarineController {
 
 	// ── Tuning constants ─────────────────────────────────────────────
 
@@ -88,12 +88,12 @@ public class StarterSubmarine implements SubmarineController {
 
 	@Override
 	public String name() {
-		return "Starter Sub";
+		return "Suberb";
 	}
 
 	@Override
 	public String shortName() {
-		return "ST";
+		return "SB";
 	}
 
 	/**
@@ -102,7 +102,7 @@ public class StarterSubmarine implements SubmarineController {
 	 */
 	@Override
 	public TorpedoController createTorpedoController() {
-		return new StarterTorpedo();
+		return new SuberbTorpedo();
 	}
 
 	// ── Match lifecycle ──────────────────────────────────────────────
@@ -297,7 +297,7 @@ public class StarterSubmarine implements SubmarineController {
 		output.publishFiringSolution(new FiringSolution(track.x(), track.y(), track.estimatedHeading(),
 				track.estimatedSpeed(), track.solutionQuality()));
 
-		// Encode the target position for StarterTorpedo using Locale.ROOT (dot decimal separator).
+		// Encode the target position for SuberbTorpedo using Locale.ROOT (dot decimal separator).
 		double targetZ = clampOperatingDepth(lastKnownTargetDepth);
 		String mission = String.format(Locale.ROOT, "%.1f,%.1f,%.1f", track.x(), track.y(), targetZ);
 		output.launchTorpedo(new TorpedoLaunchCommand(bearing, 0.0, DEFAULT_FUSE_RADIUS, mission));

@@ -1,4 +1,4 @@
-package com.example.mysub;
+package io.github.himynameisalexe.suberb;
 
 import se.hirt.searobots.api.Pose;
 import se.hirt.searobots.api.SonarContact;
@@ -21,7 +21,7 @@ import se.hirt.searobots.api.Vec3;
  * submarine return.</li>
  * </ol>
  */
-public class StarterTorpedo implements TorpedoController {
+public class SuberbTorpedo implements TorpedoController {
 
 	private static final double ACQUISITION_RANGE_METERS = 1_600.0;
 	private static final double FLOOR_CLEARANCE_METERS = 35.0;
