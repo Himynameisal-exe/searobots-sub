@@ -1,12 +1,36 @@
-# SeaRobots Submarine Template
+# Suberb
 
-A minimal, self-contained Java 25 starter repository for building an autonomous submarine
-for [SeaRobots](https://github.com/thegreystone/searobots) and the SeaRobots Open League.
+An autonomous submarine for [SeaRobots](https://github.com/thegreystone/searobots) and the
+SeaRobots Open League, built on the
+[searobots-template](https://github.com/thegreystone/searobots-template) starter.
 
-The included [StarterSubmarine](src/main/java/com/example/mysub/StarterSubmarine.java)
-and [StarterTorpedo](src/main/java/com/example/mysub/StarterTorpedo.java) are
-deliberately simple and heavily commented: **clarity and readability are prioritized over
-combat strength** so you have a clean starting point to build your own tactics.
+The brain is [Suberb](src/main/java/io/github/himynameisalexe/suberb/Suberb.java) and its
+torpedo is [SuberbTorpedo](src/main/java/io/github/himynameisalexe/suberb/SuberbTorpedo.java).
+
+## What Suberb Adds Over the Starter
+
+- **Lead targeting:** torpedoes aim at the predicted intercept point, not the enemy's current position.
+- **Friend-or-foe hints:** each torpedo is told our heading and speed at launch and ignores
+  sonar returns that are probably its own parent.
+- **Terrain-aware in every mode:** the A* planner routes around shallow water while evading,
+  tracking and pursuing, not just on patrol, with re-planning throttled to stay far below the
+  league CPU cap.
+- **Smarter evasion:** only torpedoes heading toward us trigger evasion; we pick the beam side
+  that stays inside the battle area and has deep water ahead, and change depth away from the torpedo.
+
+## Benchmark
+
+66 games per opponent, `--seed 202612`, 30 combat minutes (wins - losses, draws in brackets):
+
+| Opponent | Starter | Suberb |
+|---|---|---|
+| Default | 5 - 8 (20) *(33 games)* | **39 - 0** (27) |
+| Gemini | 0 - 30 (3) *(33 games)* | 3 - 53 (10) |
+| Claude | 2 - 26 (5) *(33 games)* | 18 - 28 (20) |
+| Codex | 4 - 22 (7) *(33 games)* | 27 - 29 (10) |
+
+Tried and rejected (no gain or worse in the same benchmark): fleeing straight away from
+torpedoes, and a 10 m fuse with closest-approach self-detonation.
 
 ---
 
@@ -19,7 +43,7 @@ Requires **JDK 25+** and **Maven 3.9+**.
    practice match.
 3. Run `mvn -Pwatch` to watch your sub fight the built-in `Claude` submarine in the 3D viewer.
 
-Then read `StarterSubmarine.onTick(...)` from top to bottom. That one method is the whole
+Then read `Suberb.onTick(...)` from top to bottom. That one method is the whole
 "brain": listen, decide (evade, pursue, or patrol), stay safe, and steer.
 
 ---
@@ -92,7 +116,7 @@ mvn -Pwatch -Dopponent=se.hirt.searobots.sub.geminineon.GeminiAttackSub \
 
 ## Visualizing Your Submarine's "Brain" in 3D
 
-`StarterSubmarine` publishes tactical telemetry via `output.publishContactEstimate(...)`,
+`Suberb` publishes tactical telemetry via `output.publishContactEstimate(...)`,
 `output.publishWaypoint(...)`, `output.publishStrategicWaypoint(...)`,
 `output.publishFiringSolution(...)`, and `output.setStatus(...)`.
 
@@ -116,8 +140,8 @@ decisions in real time:
 
 ## Making It Yours & Submitting to the League
 
-1. Rename the package (`com.example.mysub`), `StarterSubmarine`, and `StarterTorpedo` to
-   your own names. Then update the two places that name your controller class:
+1. Rename the package (`io.github.himynameisalexe.suberb`), `Suberb`, and `SuberbTorpedo` if
+   you fork this. Then update the two places that name your controller class:
    `<sub.class>` in `pom.xml`, and
    `src/main/resources/META-INF/services/se.hirt.searobots.api.SubmarineController`
    (this lets the 3D viewer list your sub in its ship picker).
@@ -132,32 +156,28 @@ decisions in real time:
 
 ---
 
-## Where to Start Improving
+## Next Ideas
 
-The starter is kept simple on purpose, so it has some obvious weaknesses that make good
-first projects:
-
-- **Terrain:** only the patrol mode plans a route around shallow water. While evading,
-  tracking, or pursuing it steers straight and only changes *depth* to clear the sea floor,
-  so it can run aground. Try using `PathPlanner` in every mode.
-- **Torpedoes:** `StarterTorpedo` homes on the strongest active sonar return. Torpedoes have
-  no friend-or-foe identification, so that return could be your own submarine.
-- **Evasion:** it simply turns 90° away from an incoming torpedo and sprints at full speed.
+- **Quieter running:** patrol and pursuit speeds are above the cavitation threshold, so we are
+  heard from far away. Try creeping or drifting with the clutch disengaged.
+- **Fewer pings:** a 220 dB ping reveals our position to the whole map.
+- **Opening search:** both subs spawn 3.2-5.6 km from the centre. Use the terrain map to ping
+  from a spot with line of sight over that ring, then relocate.
 
 ---
 
 ## Project Layout
 
 ```text
-searobots-template/
+searobots-sub/
 ├── pom.xml                                        # Local dev, viewer, sparring & test profiles (NOT run by league)
 ├── LICENSE                                        # BSD-3-Clause; replace with your own choice
 ├── .github/workflows/ci.yml                       # Automatic CI on push/PR (tests + league pre-flight)
-├── src/main/java/com/example/mysub/
-│   ├── StarterSubmarine.java                      # Simple, readable SubmarineController
-│   └── StarterTorpedo.java                        # Simple, readable TorpedoController
+├── src/main/java/io/github/himynameisalexe/suberb/
+│   ├── Suberb.java                                # The SubmarineController
+│   └── SuberbTorpedo.java                         # The TorpedoController
 ├── src/main/resources/META-INF/services/
 │   └── se.hirt.searobots.api.SubmarineController  # Names your controller class for the viewer
-└── src/test/java/com/example/mysub/
-    └── StarterSubmarineTest.java                  # Patrol test, combat replay, bare-javac check
+└── src/test/java/io/github/himynameisalexe/suberb/
+    └── SuberbTest.java                            # Patrol test, combat replay, bare-javac check
 ```

@@ -25,11 +25,22 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * A minimal, easy-to-read SeaRobots starter submarine.
+ * Suberb: an autonomous SeaRobots submarine, grown from the SeaRobots starter template.
  * <p>
- * Readability is prioritized over combat performance so you can quickly understand the API and
- * replace pieces with your own tactics.
- * <p>
+ * Improvements over the starter:
+ * <ul>
+ * <li><b>Lead targeting:</b> torpedoes are aimed at the predicted intercept point, not where the
+ * enemy is right now.</li>
+ * <li><b>Friend-or-foe hints:</b> each torpedo is told our heading and speed at launch so it can
+ * ignore sonar returns that are probably us (see {@link SuberbTorpedo}).</li>
+ * <li><b>Terrain-aware in every mode:</b> when the straight line toward the goal crosses shallow
+ * water, the built-in A* planner routes around it while evading, tracking, and pursuing too.</li>
+ * <li><b>Smarter evasion:</b> only torpedoes heading toward us trigger evasion; we pick the beam
+ * side that stays inside the battle area, has deep water ahead and needs the least turning, and
+ * change depth away from the torpedo.</li>
+ * <li><b>CPU-safe planning:</b> A* detours are re-planned at most every few seconds, keeping us far
+ * below the league's CPU cap.</li>
+ * </ul>
  * <b>Coordinate conventions in SeaRobots:</b>
  * <ul>
  * <li>World axes: {@code +x} is east, {@code +y} is north, {@code z} is negative depth in metres
@@ -48,6 +59,7 @@ public class Suberb implements SubmarineController {
 	private static final double MIN_SURFACE_DEPTH = -35.0;
 	private static final double FLOOR_CLEARANCE = 75.0;
 	private static final double BOUNDARY_MARGIN = 1_100.0;
+	private static final double BOUNDARY_MARGIN_PER_MPS = 50.0;
 
 	private static final double PATROL_THROTTLE = 0.45;
 	private static final double PURSUE_THROTTLE = 0.70;
@@ -55,12 +67,33 @@ public class Suberb implements SubmarineController {
 
 	private static final double WAYPOINT_ARRIVAL_METERS = 250.0;
 	private static final double FIRING_RANGE_METERS = 2_400.0;
-	private static final double FIRING_ALIGN_RADIANS = Math.toRadians(22.0);
-	private static final double DEFAULT_FUSE_RADIUS = 18.0;
+	private static final double FIRING_ALIGN_RADIANS = Math.toRadians(35.0);
+	/**
+	 * Proximity fuse distance (5-30 m allowed). Blast damage is 1200 * (1 - d/50)^2, so 18 m deals
+	 * ~490 damage and 10 m ~770. In a 264-game benchmark a 10 m fuse plus closest-approach
+	 * self-detonation won no more games than 18 m, so we keep the simpler setup.
+	 */
+	private static final double FUSE_RADIUS = 18.0;
 	private static final long TORPEDO_COOLDOWN_TICKS = 600; // 12 seconds at 50 Hz
 	private static final long PING_INTERVAL_TICKS = 500; // 10 seconds at 50 Hz
 	private static final long EVADE_DURATION_TICKS = 900; // 18 seconds at 50 Hz
 	private static final double CONTACT_EXPIRE_SECONDS = 45.0;
+
+	/** Rough torpedo cruise speed, used to predict where the enemy will be when it arrives. */
+	private static final double TORPEDO_SPEED_ESTIMATE = 22.0;
+	/** Never lead the target by more than this, so a noisy speed estimate cannot throw us far off. */
+	private static final double MAX_LEAD_METERS = 900.0;
+
+	/** How far ahead we check for shallow water before deciding to route around it. */
+	private static final double TERRAIN_LOOKAHEAD_METERS = 800.0;
+	private static final long DETOUR_REPLAN_TICKS = 250; // 5 seconds at 50 Hz
+
+	/**
+	 * Our own torpedoes are heard as torpedo contacts too. For this long after a launch, a torpedo
+	 * contact close to the launch bearing whose heading is unknown is assumed to be ours.
+	 */
+	private static final long OWN_TORPEDO_MEMORY_TICKS = 40 * 50;
+	private static final double OWN_TORPEDO_BEARING_TOLERANCE = Math.toRadians(25.0);
 
 	// ── Match state (reset in onMatchStart) ──────────────────────────
 
@@ -77,12 +110,21 @@ public class Suberb implements SubmarineController {
 	private int routeIndex;
 	private int patrolPointIndex;
 
+	private List<Vec3> detour = List.of();
+	private int detourIndex;
+	private long lastDetourPlanTick;
+	private double detourGoalX;
+	private double detourGoalY;
+
 	private double lastKnownTargetDepth = CRUISE_DEPTH;
 	private double lastTargetBearing = Double.NaN;
 	private long lastTorpedoTick = -TORPEDO_COOLDOWN_TICKS;
+	private double lastLaunchBearing = Double.NaN;
 	private long lastPingTick = -PING_INTERVAL_TICKS;
 	private long evadeUntilTick = -1;
 	private double evadeHeading;
+	private double evadeDepth = -240.0;
+	private int evadeSide = -1;
 
 	// ── Identity ─────────────────────────────────────────────────────
 
@@ -96,10 +138,6 @@ public class Suberb implements SubmarineController {
 		return "SB";
 	}
 
-	/**
-	 * Returns our custom torpedo controller. You can also return {@code null} to use SeaRobots'
-	 * built-in default torpedo AI.
-	 */
 	@Override
 	public TorpedoController createTorpedoController() {
 		return new SuberbTorpedo();
@@ -123,11 +161,17 @@ public class Suberb implements SubmarineController {
 		this.routeIndex = 0;
 		this.patrolPointIndex = 0;
 		this.objectiveIndex = 0;
+		this.detour = List.of();
+		this.detourIndex = 0;
+		this.lastDetourPlanTick = -DETOUR_REPLAN_TICKS;
 		this.lastKnownTargetDepth = CRUISE_DEPTH;
 		this.lastTargetBearing = Double.NaN;
 		this.lastTorpedoTick = -TORPEDO_COOLDOWN_TICKS;
+		this.lastLaunchBearing = Double.NaN;
 		this.lastPingTick = -PING_INTERVAL_TICKS;
 		this.evadeUntilTick = -1;
+		this.evadeDepth = -240.0;
+		this.evadeSide = -1;
 	}
 
 	@Override
@@ -154,7 +198,7 @@ public class Suberb implements SubmarineController {
 		long tick = input.tick();
 
 		// 1. Inspect sonar contacts: separate incoming torpedoes from enemy submarines.
-		SonarContact torpedoThreat = findStrongest(input, SonarContact.Classification.TORPEDO);
+		SonarContact torpedoThreat = findIncomingTorpedo(input);
 		SonarContact subContact = findBestSubmarineContact(input);
 
 		// 2. Update our contact track so we remember the enemy between pings.
@@ -175,10 +219,16 @@ public class Suberb implements SubmarineController {
 			output.publishContactEstimate(track.toContactEstimate(aliveBelief, "enemy"));
 		}
 
-		// 3. Pick a high-level behavior: EVADE -> PURSUE -> PATROL.
+		// 3. Pick a high-level behavior: EVADE -> PURSUE -> TRACK -> PATROL.
 		if (torpedoThreat != null) {
-			// Turn perpendicular to the incoming torpedo and sprint away.
-			evadeHeading = normalizeAngle(torpedoThreat.bearing() + Math.PI / 2.0);
+			if (tick >= evadeUntilTick) {
+				// New threat: commit to one beam side so we do not flip-flop between them.
+				evadeSide = chooseEvadeSide(pos, pose.heading(), torpedoThreat.bearing());
+				evadeDepth = chooseEvadeDepth(pos, torpedoThreat);
+			}
+			// Run across the torpedo's path. (Running straight away to drain its fuel was tested
+			// and lost ~20 more games out of 264, so beam evasion it is.)
+			evadeHeading = normalizeAngle(torpedoThreat.bearing() + evadeSide * Math.PI / 2.0);
 			evadeUntilTick = tick + EVADE_DURATION_TICKS;
 		}
 
@@ -188,12 +238,15 @@ public class Suberb implements SubmarineController {
 
 		if (tick < evadeUntilTick) {
 			output.setStatus("EVADE");
-			desiredHeading = evadeHeading;
-			desiredDepth = -240.0;
+			double goalX = pos.x() + Math.sin(evadeHeading) * 2_000.0;
+			double goalY = pos.y() + Math.cos(evadeHeading) * 2_000.0;
+			desiredHeading = routeAroundTerrain(pos, evadeHeading, goalX, goalY, tick, output);
+			desiredDepth = evadeDepth;
 			throttle = EVADE_THROTTLE;
 		} else if (track != null) {
 			output.setStatus("PURSUE");
-			desiredHeading = bearingTo(pos.x(), pos.y(), track.x(), track.y());
+			double directHeading = bearingTo(pos.x(), pos.y(), track.x(), track.y());
+			desiredHeading = routeAroundTerrain(pos, directHeading, track.x(), track.y(), tick, output);
 			desiredDepth = clampOperatingDepth(lastKnownTargetDepth);
 			throttle = PURSUE_THROTTLE;
 
@@ -203,11 +256,14 @@ public class Suberb implements SubmarineController {
 		} else if (!Double.isNaN(lastTargetBearing)) {
 			// We heard a bearing-only passive contact without a range fix yet: turn toward it and ping.
 			output.setStatus("TRACK");
-			desiredHeading = lastTargetBearing;
+			double goalX = pos.x() + Math.sin(lastTargetBearing) * 2_000.0;
+			double goalY = pos.y() + Math.cos(lastTargetBearing) * 2_000.0;
+			desiredHeading = routeAroundTerrain(pos, lastTargetBearing, goalX, goalY, tick, output);
 			throttle = PURSUE_THROTTLE;
 			maybePing(input, output);
 		} else {
 			output.setStatus("PATROL");
+			detour = List.of();
 			Vec3 waypoint = nextNavigationWaypoint(pos, output);
 			desiredHeading = bearingTo(pos.x(), pos.y(), waypoint.x(), waypoint.y());
 			desiredDepth = waypoint.z();
@@ -215,7 +271,8 @@ public class Suberb implements SubmarineController {
 		}
 
 		// 4. Safety overrides: stay inside the battle area and clear of the sea floor.
-		desiredHeading = applyBoundarySafety(pos, desiredHeading);
+		double speed = input.self().velocity().speed();
+		desiredHeading = applyBoundarySafety(pos, Double.isFinite(speed) ? speed : 0.0, desiredHeading);
 		desiredDepth = applyTerrainSafety(pos, desiredHeading, desiredDepth, input.recommendedTerrainClearance());
 
 		// 5. Convert desired heading & depth into rudder, stern planes, ballast, and throttle.
@@ -224,19 +281,33 @@ public class Suberb implements SubmarineController {
 
 	// ── Sonar & weapons helpers ──────────────────────────────────────
 
-	private static SonarContact findStrongest(SubmarineInput input, SonarContact.Classification kind) {
+	/**
+	 * Returns the strongest torpedo contact that looks like it is coming for us. Torpedoes that are
+	 * clearly running away from us (including our own, just after launch) are ignored.
+	 */
+	private SonarContact findIncomingTorpedo(SubmarineInput input) {
 		SonarContact best = null;
-		for (SonarContact c : input.activeSonarReturns()) {
-			if (c.classification() == kind && (best == null || c.signalExcess() > best.signalExcess())) {
-				best = c;
-			}
-		}
-		for (SonarContact c : input.sonarContacts()) {
-			if (c.classification() == kind && (best == null || c.signalExcess() > best.signalExcess())) {
-				best = c;
+		for (List<SonarContact> list : List.of(input.activeSonarReturns(), input.sonarContacts())) {
+			for (SonarContact c : list) {
+				if (c.classification() == SonarContact.Classification.TORPEDO && isIncoming(c, input.tick())
+						&& (best == null || c.signalExcess() > best.signalExcess())) {
+					best = c;
+				}
 			}
 		}
 		return best;
+	}
+
+	private boolean isIncoming(SonarContact torpedo, long tick) {
+		double heading = torpedo.estimatedHeading();
+		if (Double.isFinite(heading) && torpedo.solutionQuality() > 0.2) {
+			// Moving roughly along the bearing from us to it means it is moving away from us.
+			return Math.abs(shortestAngleDelta(torpedo.bearing(), heading)) > Math.toRadians(70.0);
+		}
+		// Heading unknown: shortly after we fired, a torpedo near our launch bearing is probably ours.
+		boolean recentlyFired = tick - lastTorpedoTick < OWN_TORPEDO_MEMORY_TICKS && Double.isFinite(lastLaunchBearing);
+		return !(recentlyFired
+				&& Math.abs(shortestAngleDelta(lastLaunchBearing, torpedo.bearing())) < OWN_TORPEDO_BEARING_TOLERANCE);
 	}
 
 	private static SonarContact findBestSubmarineContact(SubmarineInput input) {
@@ -280,14 +351,14 @@ public class Suberb implements SubmarineController {
 
 		Pose pose = input.self().pose();
 		Vec3 pos = pose.position();
-		double dx = track.x() - pos.x();
-		double dy = track.y() - pos.y();
-		double distance = Math.hypot(dx, dy);
+		double distance = Math.hypot(track.x() - pos.x(), track.y() - pos.y());
 		if (distance > FIRING_RANGE_METERS || distance < 200.0) {
 			return;
 		}
 
-		double bearing = bearingTo(pos.x(), pos.y(), track.x(), track.y());
+		// Aim where the enemy will be when the torpedo gets there.
+		double[] aim = interceptPoint(pos, track);
+		double bearing = bearingTo(pos.x(), pos.y(), aim[0], aim[1]);
 		double headingError = Math.abs(shortestAngleDelta(pose.heading(), bearing));
 		if (headingError > FIRING_ALIGN_RADIANS) {
 			return;
@@ -297,14 +368,139 @@ public class Suberb implements SubmarineController {
 		output.publishFiringSolution(new FiringSolution(track.x(), track.y(), track.estimatedHeading(),
 				track.estimatedSpeed(), track.solutionQuality()));
 
-		// Encode the target position for SuberbTorpedo using Locale.ROOT (dot decimal separator).
+		// Mission data: aim point, then our own heading and speed so the torpedo can avoid us.
 		double targetZ = clampOperatingDepth(lastKnownTargetDepth);
-		String mission = String.format(Locale.ROOT, "%.1f,%.1f,%.1f", track.x(), track.y(), targetZ);
-		output.launchTorpedo(new TorpedoLaunchCommand(bearing, 0.0, DEFAULT_FUSE_RADIUS, mission));
+		double ownSpeed = input.self().velocity().speed();
+		String mission = String.format(Locale.ROOT, "%.1f,%.1f,%.1f,%.4f,%.2f", aim[0], aim[1], targetZ,
+				pose.heading(), Double.isFinite(ownSpeed) ? ownSpeed : 0.0);
+		output.launchTorpedo(new TorpedoLaunchCommand(bearing, 0.0, FUSE_RADIUS, mission));
 		lastTorpedoTick = input.tick();
+		lastLaunchBearing = bearing;
+	}
+
+	/**
+	 * Predicts where the target will be when a torpedo reaches it, assuming it keeps its estimated
+	 * course and speed. Falls back to the current position if the motion estimate is unreliable.
+	 */
+	private static double[] interceptPoint(Vec3 from, SonarTrack.Estimate track) {
+		double heading = track.estimatedHeading();
+		double speed = track.estimatedSpeed();
+		if (!Double.isFinite(heading) || !Double.isFinite(speed) || speed <= 0.3 || track.solutionQuality() < 0.2) {
+			return new double[] {track.x(), track.y()};
+		}
+		double vx = Math.sin(heading) * speed;
+		double vy = Math.cos(heading) * speed;
+		double ax = track.x();
+		double ay = track.y();
+		for (int i = 0; i < 4; i++) {
+			double t = Math.hypot(ax - from.x(), ay - from.y()) / TORPEDO_SPEED_ESTIMATE;
+			ax = track.x() + vx * t;
+			ay = track.y() + vy * t;
+		}
+		double lead = Math.hypot(ax - track.x(), ay - track.y());
+		if (lead > MAX_LEAD_METERS) {
+			double s = MAX_LEAD_METERS / lead;
+			ax = track.x() + (ax - track.x()) * s;
+			ay = track.y() + (ay - track.y()) * s;
+		}
+		return new double[] {ax, ay};
+	}
+
+	// ── Evasion helpers ──────────────────────────────────────────────
+
+	/**
+	 * Picks which beam (+1 = starboard of the torpedo bearing, -1 = port) to run toward: never one
+	 * that leads out of the battle area, preferably one with deep water ahead, and otherwise the one
+	 * that needs the least turning.
+	 */
+	private int chooseEvadeSide(Vec3 pos, double currentHeading, double torpedoBearing) {
+		double bestScore = Double.NEGATIVE_INFINITY;
+		int bestSide = -1;
+		for (int side : new int[] {-1, 1}) {
+			double heading = normalizeAngle(torpedoBearing + side * Math.PI / 2.0);
+			double score = -0.3 * Math.abs(shortestAngleDelta(currentHeading, heading));
+			if (!isPathClear(pos, heading, TERRAIN_LOOKAHEAD_METERS)) {
+				score -= 10.0;
+			}
+			double aheadX = pos.x() + Math.sin(heading) * 2_000.0;
+			double aheadY = pos.y() + Math.cos(heading) * 2_000.0;
+			if (!battleArea.contains(aheadX, aheadY) || battleArea.distanceToBoundary(aheadX, aheadY) < BOUNDARY_MARGIN) {
+				score -= 100.0; // leaving the battle area forfeits the match: never worth it
+			}
+			if (score > bestScore) {
+				bestScore = score;
+				bestSide = side;
+			}
+		}
+		return bestSide;
+	}
+
+	/** Changes depth away from the torpedo: dive if it is above us, climb if it is below. */
+	private double chooseEvadeDepth(Vec3 pos, SonarContact torpedo) {
+		double torpedoDepth = torpedo.estimatedDepth();
+		if (!Double.isFinite(torpedoDepth)) {
+			return clampOperatingDepth(-240.0);
+		}
+		double target = torpedoDepth > pos.z() ? pos.z() - 120.0 : pos.z() + 120.0;
+		return clampOperatingDepth(target);
 	}
 
 	// ── Navigation & safety helpers ──────────────────────────────────
+
+	/**
+	 * Returns {@code directHeading} when the water ahead is deep enough; otherwise follows an A*
+	 * detour toward the goal (re-planned every few seconds as the goal moves).
+	 */
+	private double routeAroundTerrain(Vec3 pos, double directHeading, double goalX, double goalY, long tick,
+			SubmarineOutput output) {
+		double distanceToGoal = Math.hypot(goalX - pos.x(), goalY - pos.y());
+		if (isPathClear(pos, directHeading, Math.min(TERRAIN_LOOKAHEAD_METERS, distanceToGoal))) {
+			detour = List.of();
+			return directHeading;
+		}
+
+		// A* is expensive and the league caps CPU time, so re-plan at most every few seconds, and a
+		// little sooner only if the goal moved a lot or we finished the detour. A failed search
+		// (empty route) also waits out the full interval instead of retrying every tick.
+		long sinceLastPlan = tick - lastDetourPlanTick;
+		boolean goalMoved = Math.hypot(goalX - detourGoalX, goalY - detourGoalY) > 800.0;
+		boolean detourFinished = !detour.isEmpty() && detourIndex >= detour.size();
+		if (sinceLastPlan >= DETOUR_REPLAN_TICKS || ((goalMoved || detourFinished) && sinceLastPlan >= 50)) {
+			detour = pathPlanner.findPath(pos.x(), pos.y(), goalX, goalY, CRUISE_DEPTH, 0.25, 250.0);
+			detourIndex = 0;
+			lastDetourPlanTick = tick;
+			detourGoalX = goalX;
+			detourGoalY = goalY;
+		}
+		while (detourIndex < detour.size()) {
+			Vec3 wp = detour.get(detourIndex);
+			if (Math.hypot(wp.x() - pos.x(), wp.y() - pos.y()) < WAYPOINT_ARRIVAL_METERS) {
+				detourIndex++;
+			} else {
+				break;
+			}
+		}
+		if (detourIndex >= detour.size()) {
+			return directHeading; // no route found; terrain depth safety still keeps us off the floor
+		}
+		for (int i = detourIndex; i < detour.size(); i++) {
+			Vec3 wp = detour.get(i);
+			output.publishWaypoint(new Waypoint(wp.x(), wp.y(), wp.z(), i == detourIndex));
+		}
+		Vec3 next = detour.get(detourIndex);
+		return bearingTo(pos.x(), pos.y(), next.x(), next.y());
+	}
+
+	private boolean isPathClear(Vec3 pos, double heading, double distance) {
+		double sinH = Math.sin(heading);
+		double cosH = Math.cos(heading);
+		for (double ahead = 100.0; ahead <= distance; ahead += 100.0) {
+			if (!pathPlanner.isSafe(pos.x() + sinH * ahead, pos.y() + cosH * ahead)) {
+				return false;
+			}
+		}
+		return true;
+	}
 
 	private Vec3 nextNavigationWaypoint(Vec3 pos, SubmarineOutput output) {
 		// Advance along mandatory navigation objectives if any were assigned.
@@ -361,8 +557,10 @@ public class Suberb implements SubmarineController {
 		return new Vec3(corner[0], corner[1], CRUISE_DEPTH);
 	}
 
-	private double applyBoundarySafety(Vec3 pos, double desiredHeading) {
-		if (battleArea.distanceToBoundary(pos.x(), pos.y()) < BOUNDARY_MARGIN) {
+	private double applyBoundarySafety(Vec3 pos, double speed, double desiredHeading) {
+		// Faster means a wider turning circle, so start turning back earlier.
+		double margin = BOUNDARY_MARGIN + BOUNDARY_MARGIN_PER_MPS * Math.max(0.0, speed);
+		if (battleArea.distanceToBoundary(pos.x(), pos.y()) < margin) {
 			// Turn smoothly back toward the center of the map (0, 0).
 			return bearingTo(pos.x(), pos.y(), 0.0, 0.0);
 		}

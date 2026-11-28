@@ -10,15 +10,16 @@ import se.hirt.searobots.api.TorpedoOutput;
 import se.hirt.searobots.api.Vec3;
 
 /**
- * A minimal, easy-to-read autonomous torpedo controller.
+ * Suberb's autonomous torpedo controller.
  * <p>
  * After launch, a torpedo has no communication link to its parent submarine and no friend-or-foe
- * identification (FFI). This starter controller simply:
+ * identification (FFI). This controller:
  * <ol>
- * <li>Reads the initial target coordinates {@code x,y,z} from {@code missionData}.</li>
- * <li>Runs toward that point at full throttle while clearing terrain.</li>
- * <li>Turns on active sonar once within acquisition range and homes directly on the strongest
- * submarine return.</li>
+ * <li>Reads the aim point {@code x,y,z} and, optionally, the parent's heading and speed at launch
+ * from {@code missionData}.</li>
+ * <li>Runs toward the aim point at full throttle while clearing terrain.</li>
+ * <li>Turns on active sonar once within acquisition range and homes on the return closest to the
+ * expected target, ignoring returns that are probably its own parent submarine.</li>
  * </ol>
  */
 public class SuberbTorpedo implements TorpedoController {
@@ -27,15 +28,31 @@ public class SuberbTorpedo implements TorpedoController {
 	private static final double FLOOR_CLEARANCE_METERS = 35.0;
 	private static final double MIN_SURFACE_DEPTH = -12.0;
 
+	/** Returns within this distance of where we think our parent is are ignored... */
+	private static final double PARENT_SAFE_RADIUS = 350.0;
+	/** ...and that bubble grows over time, because the parent may have changed course. */
+	private static final double PARENT_UNCERTAINTY_GROWTH = 2.5; // metres per second
+	/** Returns behind us are only trusted when well clear of the parent bubble. */
+	private static final double REAR_CONE_RADIANS = Math.toRadians(110.0);
+
 	private TerrainMap terrain;
 	private double targetX;
 	private double targetY;
 	private double targetZ = -150.0;
 	private boolean hasTarget;
 
+	// Dead-reckoned parent submarine (where we were launched from, and how it was moving).
+	private Vec3 launchPos;
+	private double parentHeading = Double.NaN;
+	private double parentSpeed;
+	private double secondsSinceLaunch;
+
 	@Override
 	public void onLaunch(TorpedoLaunchContext context) {
 		this.terrain = context.terrain();
+		this.launchPos = context.launchPosition();
+		this.parentHeading = context.launchHeading();
+		this.secondsSinceLaunch = 0.0;
 		String data = context.missionData();
 		if (data == null || data.isBlank()) {
 			return;
@@ -49,6 +66,14 @@ public class SuberbTorpedo implements TorpedoController {
 					targetZ = Double.parseDouble(parts[2].trim());
 				}
 				hasTarget = Double.isFinite(targetX) && Double.isFinite(targetY) && Double.isFinite(targetZ);
+				if (parts.length >= 5) {
+					double h = Double.parseDouble(parts[3].trim());
+					double s = Double.parseDouble(parts[4].trim());
+					if (Double.isFinite(h) && Double.isFinite(s)) {
+						parentHeading = h;
+						parentSpeed = Math.max(0.0, s);
+					}
+				}
 			} catch (NumberFormatException ignored) {
 				hasTarget = false;
 			}
@@ -59,17 +84,18 @@ public class SuberbTorpedo implements TorpedoController {
 	public void onTick(TorpedoInput input, TorpedoOutput output) {
 		Pose pose = input.self();
 		Vec3 pos = pose.position();
+		secondsSinceLaunch += input.deltaTimeSeconds();
 
 		// Keep full throttle so the negatively buoyant torpedo maintains lift and control authority.
 		output.setThrottle(1.0);
 
-		// 1. Update our aim point if we got an active sonar return this tick.
-		SonarContact activeHit = findBestActiveReturn(input);
-		if (activeHit != null && activeHit.range() > 0) {
-			targetX = pos.x() + Math.sin(activeHit.bearing()) * activeHit.range();
-			targetY = pos.y() + Math.cos(activeHit.bearing()) * activeHit.range();
-			if (Double.isFinite(activeHit.estimatedDepth())) {
-				targetZ = activeHit.estimatedDepth();
+		// 1. Update our aim point if we got a believable active sonar return this tick.
+		double[] hit = findBestActiveReturn(input, pose);
+		if (hit != null) {
+			targetX = hit[0];
+			targetY = hit[1];
+			if (Double.isFinite(hit[2])) {
+				targetZ = hit[2];
 			}
 			hasTarget = true;
 		}
@@ -105,15 +131,55 @@ public class SuberbTorpedo implements TorpedoController {
 		output.setSternPlanes(sternPlanes);
 	}
 
-	private static SonarContact findBestActiveReturn(TorpedoInput input) {
-		SonarContact best = null;
+	/**
+	 * Picks the active return closest to where we expect the target, skipping returns that are
+	 * probably our own parent submarine. Returns {@code {x, y, depth}} or {@code null}.
+	 */
+	private double[] findBestActiveReturn(TorpedoInput input, Pose pose) {
+		Vec3 pos = pose.position();
+		double[] best = null;
+		double bestScore = Double.POSITIVE_INFINITY;
 		for (SonarContact c : input.activeSonarReturns()) {
-			if (c.classification() != SonarContact.Classification.TORPEDO
-					&& (best == null || c.signalExcess() > best.signalExcess())) {
-				best = c;
+			if (c.classification() == SonarContact.Classification.TORPEDO || !(c.range() > 0)) {
+				continue;
+			}
+			double x = pos.x() + Math.sin(c.bearing()) * c.range();
+			double y = pos.y() + Math.cos(c.bearing()) * c.range();
+			if (isProbablyParent(x, y, pose, c.bearing())) {
+				continue;
+			}
+			// Closest to the expected target wins; with no expectation, the strongest echo wins.
+			double score = hasTarget ? Math.hypot(x - targetX, y - targetY) : -c.signalExcess();
+			if (score < bestScore) {
+				bestScore = score;
+				best = new double[] {x, y, c.estimatedDepth()};
 			}
 		}
 		return best;
+	}
+
+	private double distanceToParent(double x, double y) {
+		if (launchPos == null || !Double.isFinite(parentHeading)) {
+			return Double.POSITIVE_INFINITY;
+		}
+		double travelled = parentSpeed * secondsSinceLaunch;
+		double parentX = launchPos.x() + Math.sin(parentHeading) * travelled;
+		double parentY = launchPos.y() + Math.cos(parentHeading) * travelled;
+		return Math.hypot(x - parentX, y - parentY);
+	}
+
+	private boolean isProbablyParent(double x, double y, Pose pose, double bearing) {
+		if (launchPos == null || !Double.isFinite(parentHeading)) {
+			return false;
+		}
+		double distanceToParent = distanceToParent(x, y);
+		double bubble = PARENT_SAFE_RADIUS + PARENT_UNCERTAINTY_GROWTH * secondsSinceLaunch;
+		if (distanceToParent < bubble) {
+			return true;
+		}
+		// Our parent is normally behind us, so be extra careful with echoes from astern.
+		boolean astern = Math.abs(shortestAngleDelta(pose.heading(), bearing)) > REAR_CONE_RADIANS;
+		return astern && distanceToParent < 2.0 * bubble;
 	}
 
 	private double applyTerrainClearance(Vec3 pos, double heading, double desiredDepth) {
