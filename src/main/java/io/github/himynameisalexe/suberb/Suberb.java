@@ -38,6 +38,8 @@ import java.util.Locale;
  * <li><b>Smarter evasion:</b> only torpedoes heading toward us trigger evasion; we pick the beam
  * side that stays inside the battle area, has deep water ahead and needs the least turning, and
  * change depth away from the torpedo.</li>
+ * <li><b>Counter-fire:</b> when a torpedo comes at us we immediately fire one back along its
+ * bearing toward its launcher, and keep pinging and shooting while we evade.</li>
  * <li><b>CPU-safe planning:</b> A* detours are re-planned at most every few seconds, keeping us far
  * below the league's CPU cap.</li>
  * </ul>
@@ -53,20 +55,46 @@ import java.util.Locale;
  */
 public class Suberb implements SubmarineController {
 
+	// ── Tactics switches (each one was benchmarked on its own) ───────
+	//
+	// Benchmark: 66 games against each of Default, Gemini, Claude and Codex (264 games, seed
+	// 202612, 30 combat minutes), as wins - losses - draws:
+	//   none of these switches        87 - 110 -  67
+	//   STEALTH                       71 -  77 - 116
+	//   COUNTER_FIRE                  95 -  67 - 102   <- shipped
+	//   STEALTH + COUNTER_FIRE        62 -  71 - 131
+	//   all three                     35 - 128 - 101
+
+	/**
+	 * Run slow and deep, ping rarely and shoot from further away. Speed costs 2 dB of noise per m/s
+	 * plus up to 15 dB of cavitation, and cavitation starts later the deeper we are. It makes us
+	 * harder to kill but turns many wins into draws, so it is off for now.
+	 */
+	private static final boolean STEALTH = false;
+	/** When a torpedo comes at us, immediately fire one back along its bearing, then keep shooting while evading. */
+	private static final boolean COUNTER_FIRE = true;
+	/**
+	 * Launch a slow, noisy, pinging decoy torpedo at the start so the enemy chases a fake
+	 * "submarine". Torpedoes slower than 18 m/s are classified as submarines, but Gemini still
+	 * tracked us rather than the decoy, and losing a torpedo of eight hurt: off.
+	 */
+	private static final boolean OPENING_DECOY = false;
+
 	// ── Tuning constants ─────────────────────────────────────────────
 
-	private static final double CRUISE_DEPTH = -180.0;
+	private static final double CRUISE_DEPTH = STEALTH ? -260.0 : -180.0;
 	private static final double MIN_SURFACE_DEPTH = -35.0;
 	private static final double FLOOR_CLEARANCE = 75.0;
 	private static final double BOUNDARY_MARGIN = 1_100.0;
 	private static final double BOUNDARY_MARGIN_PER_MPS = 50.0;
 
-	private static final double PATROL_THROTTLE = 0.45;
-	private static final double PURSUE_THROTTLE = 0.70;
+	// Top speed is ~15 m/s and speed grows with the square root of throttle.
+	private static final double PATROL_THROTTLE = STEALTH ? 0.14 : 0.45; // ~5.6 vs ~10 m/s
+	private static final double PURSUE_THROTTLE = STEALTH ? 0.25 : 0.70; // ~7.5 vs ~12.5 m/s
 	private static final double EVADE_THROTTLE = 1.00;
 
 	private static final double WAYPOINT_ARRIVAL_METERS = 250.0;
-	private static final double FIRING_RANGE_METERS = 2_400.0;
+	private static final double FIRING_RANGE_METERS = STEALTH ? 3_500.0 : 2_400.0;
 	private static final double FIRING_ALIGN_RADIANS = Math.toRadians(35.0);
 	/**
 	 * Proximity fuse distance (5-30 m allowed). Blast damage is 1200 * (1 - d/50)^2, so 18 m deals
@@ -75,7 +103,7 @@ public class Suberb implements SubmarineController {
 	 */
 	private static final double FUSE_RADIUS = 18.0;
 	private static final long TORPEDO_COOLDOWN_TICKS = 600; // 12 seconds at 50 Hz
-	private static final long PING_INTERVAL_TICKS = 500; // 10 seconds at 50 Hz
+	private static final long PING_INTERVAL_TICKS = STEALTH ? 1_500 : 500; // 30 vs 10 seconds at 50 Hz
 	private static final long EVADE_DURATION_TICKS = 900; // 18 seconds at 50 Hz
 	private static final double CONTACT_EXPIRE_SECONDS = 45.0;
 
@@ -94,6 +122,25 @@ public class Suberb implements SubmarineController {
 	 */
 	private static final long OWN_TORPEDO_MEMORY_TICKS = 40 * 50;
 	private static final double OWN_TORPEDO_BEARING_TOLERANCE = Math.toRadians(25.0);
+
+	/**
+	 * Counter-fire: the enemy usually launches from ~3.3 km and its torpedo comes more or less
+	 * straight at us, so the launcher is roughly this far out along the torpedo's bearing.
+	 */
+	private static final double COUNTER_FIRE_RANGE = 3_300.0;
+	private static final long COUNTER_FIRE_MIN_GAP_TICKS = 150; // 3 seconds at 50 Hz
+
+	/**
+	 * Decoy: torpedoes faster than 18 m/s are classified as torpedoes, anything slower as a
+	 * submarine. At 30% throttle a torpedo runs ~12.6 m/s and is louder than a creeping sub.
+	 */
+	private static final long DECOY_LAUNCH_TICK = 100; // 2 seconds in, once the tube is ready
+	private static final double DECOY_THROTTLE = 0.30;
+	private static final double DECOY_SPEED = 12.6;
+	private static final double DECOY_RUN_METERS = 3_000.0; // 240 s of fuel at DECOY_SPEED
+	private static final long DECOY_LIFETIME_TICKS = 300 * 50; // fuel plus a little coasting
+	private static final double DECOY_BEARING_TOLERANCE = Math.toRadians(10.0);
+	private static final double DECOY_POSITION_TOLERANCE = 600.0;
 
 	// ── Match state (reset in onMatchStart) ──────────────────────────
 
@@ -125,6 +172,12 @@ public class Suberb implements SubmarineController {
 	private double evadeHeading;
 	private double evadeDepth = -240.0;
 	private int evadeSide = -1;
+
+	private boolean decoyLaunched;
+	private long decoyLaunchTick;
+	private double decoyLaunchX;
+	private double decoyLaunchY;
+	private double decoyHeading;
 
 	// ── Identity ─────────────────────────────────────────────────────
 
@@ -172,6 +225,7 @@ public class Suberb implements SubmarineController {
 		this.evadeUntilTick = -1;
 		this.evadeDepth = -240.0;
 		this.evadeSide = -1;
+		this.decoyLaunched = false;
 	}
 
 	@Override
@@ -196,6 +250,9 @@ public class Suberb implements SubmarineController {
 		Pose pose = input.self().pose();
 		Vec3 pos = pose.position();
 		long tick = input.tick();
+
+		// 0. Opening move: send a decoy off to draw the enemy's attention.
+		maybeLaunchDecoy(input, output, pose);
 
 		// 1. Inspect sonar contacts: separate incoming torpedoes from enemy submarines.
 		SonarContact torpedoThreat = findIncomingTorpedo(input);
@@ -225,6 +282,8 @@ public class Suberb implements SubmarineController {
 				// New threat: commit to one beam side so we do not flip-flop between them.
 				evadeSide = chooseEvadeSide(pos, pose.heading(), torpedoThreat.bearing());
 				evadeDepth = chooseEvadeDepth(pos, torpedoThreat);
+				// Shoot back along the torpedo's bearing before turning away: the launcher is out there.
+				counterFire(input, output, torpedoThreat);
 			}
 			// Run across the torpedo's path. (Running straight away to drain its fuel was tested
 			// and lost ~20 more games out of 264, so beam evasion it is.)
@@ -243,16 +302,22 @@ public class Suberb implements SubmarineController {
 			desiredHeading = routeAroundTerrain(pos, evadeHeading, goalX, goalY, tick, output);
 			desiredDepth = evadeDepth;
 			throttle = EVADE_THROTTLE;
+			if (COUNTER_FIRE && track != null) {
+				// The enemy often sprints away from our counter-shot and gives itself away: follow up.
+				maybePing(input, output);
+				maybeFireTorpedo(input, output, track, true);
+			}
 		} else if (track != null) {
 			output.setStatus("PURSUE");
 			double directHeading = bearingTo(pos.x(), pos.y(), track.x(), track.y());
 			desiredHeading = routeAroundTerrain(pos, directHeading, track.x(), track.y(), tick, output);
-			desiredDepth = clampOperatingDepth(lastKnownTargetDepth);
+			// Sneaking up deep is quieter; the torpedo handles the depth difference.
+			desiredDepth = STEALTH ? CRUISE_DEPTH : clampOperatingDepth(lastKnownTargetDepth);
 			throttle = PURSUE_THROTTLE;
 
 			// Ping periodically while hunting so we get a crisp range + depth fix.
 			maybePing(input, output);
-			maybeFireTorpedo(input, output, track);
+			maybeFireTorpedo(input, output, track, false);
 		} else if (!Double.isNaN(lastTargetBearing)) {
 			// We heard a bearing-only passive contact without a range fix yet: turn toward it and ping.
 			output.setStatus("TRACK");
@@ -290,7 +355,7 @@ public class Suberb implements SubmarineController {
 		for (List<SonarContact> list : List.of(input.activeSonarReturns(), input.sonarContacts())) {
 			for (SonarContact c : list) {
 				if (c.classification() == SonarContact.Classification.TORPEDO && isIncoming(c, input.tick())
-						&& (best == null || c.signalExcess() > best.signalExcess())) {
+						&& !isProbablyOurDecoy(c, input) && (best == null || c.signalExcess() > best.signalExcess())) {
 					best = c;
 				}
 			}
@@ -310,11 +375,11 @@ public class Suberb implements SubmarineController {
 				&& Math.abs(shortestAngleDelta(lastLaunchBearing, torpedo.bearing())) < OWN_TORPEDO_BEARING_TOLERANCE);
 	}
 
-	private static SonarContact findBestSubmarineContact(SubmarineInput input) {
+	private SonarContact findBestSubmarineContact(SubmarineInput input) {
 		// Prefer active sonar returns (they include accurate range and depth).
 		SonarContact best = null;
 		for (SonarContact c : input.activeSonarReturns()) {
-			if (c.classification() != SonarContact.Classification.TORPEDO
+			if (c.classification() != SonarContact.Classification.TORPEDO && !isProbablyOurDecoy(c, input)
 					&& (best == null || c.signalExcess() > best.signalExcess())) {
 				best = c;
 			}
@@ -323,12 +388,101 @@ public class Suberb implements SubmarineController {
 			return best;
 		}
 		for (SonarContact c : input.sonarContacts()) {
-			if (c.classification() != SonarContact.Classification.TORPEDO
+			if (c.classification() != SonarContact.Classification.TORPEDO && !isProbablyOurDecoy(c, input)
 					&& (best == null || c.signalExcess() > best.signalExcess())) {
 				best = c;
 			}
 		}
 		return best;
+	}
+
+	// ── Decoy & counter-fire ─────────────────────────────────────────
+
+	/**
+	 * Launches one decoy early in the match: a slow torpedo that the enemy's sonar classifies as a
+	 * submarine, sent on the course furthest from our own that stays inside the battle area.
+	 */
+	private void maybeLaunchDecoy(SubmarineInput input, SubmarineOutput output, Pose pose) {
+		if (!OPENING_DECOY || decoyLaunched || input.tick() < DECOY_LAUNCH_TICK
+				|| input.self().torpedoesRemaining() <= 0) {
+			return;
+		}
+		Vec3 pos = pose.position();
+		double bestHeading = normalizeAngle(pose.heading() + Math.PI);
+		double bestScore = Double.NEGATIVE_INFINITY;
+		for (int i = 0; i < 12; i++) {
+			double heading = i * Math.PI / 6.0;
+			double score = Math.abs(shortestAngleDelta(pose.heading(), heading)); // diverge from our course
+			double endX = pos.x() + Math.sin(heading) * DECOY_RUN_METERS;
+			double endY = pos.y() + Math.cos(heading) * DECOY_RUN_METERS;
+			if (!battleArea.contains(endX, endY) || battleArea.distanceToBoundary(endX, endY) < 800.0) {
+				score -= 10.0;
+			}
+			if (!isPathClear(pos, heading, 1_500.0)) {
+				score -= 3.0;
+			}
+			if (score > bestScore) {
+				bestScore = score;
+				bestHeading = heading;
+			}
+		}
+		String mission = String.format(Locale.ROOT, "DECOY,%.4f,%.3f", bestHeading, DECOY_THROTTLE);
+		output.launchTorpedo(new TorpedoLaunchCommand(bestHeading, 0.0, config.minFuseRadius(), mission));
+		decoyLaunched = true;
+		decoyLaunchTick = input.tick();
+		decoyLaunchX = pos.x();
+		decoyLaunchY = pos.y();
+		decoyHeading = bestHeading;
+	}
+
+	/** True if a contact lines up with where our own decoy should be by now. */
+	private boolean isProbablyOurDecoy(SonarContact c, SubmarineInput input) {
+		if (!decoyLaunched || input.tick() - decoyLaunchTick > DECOY_LIFETIME_TICKS) {
+			return false;
+		}
+		double seconds = (input.tick() - decoyLaunchTick) * input.deltaTimeSeconds();
+		double run = Math.min(DECOY_RUN_METERS, DECOY_SPEED * seconds);
+		double dx = decoyLaunchX + Math.sin(decoyHeading) * run;
+		double dy = decoyLaunchY + Math.cos(decoyHeading) * run;
+		Vec3 pos = input.self().pose().position();
+		if (c.range() > 0 && Double.isFinite(c.range())) {
+			double cx = pos.x() + Math.sin(c.bearing()) * c.range();
+			double cy = pos.y() + Math.cos(c.bearing()) * c.range();
+			return Math.hypot(cx - dx, cy - dy) < DECOY_POSITION_TOLERANCE;
+		}
+		if (Math.hypot(dx - pos.x(), dy - pos.y()) < 100.0) {
+			return true; // still right next to us: any bearing could be it
+		}
+		double decoyBearing = bearingTo(pos.x(), pos.y(), dx, dy);
+		return Math.abs(shortestAngleDelta(decoyBearing, c.bearing())) < DECOY_BEARING_TOLERANCE;
+	}
+
+	/** Fires one torpedo back along an incoming torpedo's bearing, toward where its launcher should be. */
+	private void counterFire(SubmarineInput input, SubmarineOutput output, SonarContact threat) {
+		if (!COUNTER_FIRE || input.self().torpedoesRemaining() <= 0
+				|| input.tick() - lastTorpedoTick < COUNTER_FIRE_MIN_GAP_TICKS) {
+			return;
+		}
+		Pose pose = input.self().pose();
+		Vec3 pos = pose.position();
+		double bearing = threat.bearing();
+		double aimX = pos.x() + Math.sin(bearing) * COUNTER_FIRE_RANGE;
+		double aimY = pos.y() + Math.cos(bearing) * COUNTER_FIRE_RANGE;
+		launchAttackTorpedo(input, output, bearing, aimX, aimY);
+		// Deliberately not recording lastLaunchBearing: that would make us ignore the very torpedo
+		// we are running from, since it sits on the same bearing.
+	}
+
+	private void launchAttackTorpedo(SubmarineInput input, SubmarineOutput output, double bearing, double aimX,
+			double aimY) {
+		Pose pose = input.self().pose();
+		// Mission data: aim point, then our own heading and speed so the torpedo can avoid us.
+		double targetZ = clampOperatingDepth(lastKnownTargetDepth);
+		double ownSpeed = input.self().velocity().speed();
+		String mission = String.format(Locale.ROOT, "%.1f,%.1f,%.1f,%.4f,%.2f", aimX, aimY, targetZ, pose.heading(),
+				Double.isFinite(ownSpeed) ? ownSpeed : 0.0);
+		output.launchTorpedo(new TorpedoLaunchCommand(bearing, 0.0, FUSE_RADIUS, mission));
+		lastTorpedoTick = input.tick();
 	}
 
 	private void maybePing(SubmarineInput input, SubmarineOutput output) {
@@ -338,7 +492,8 @@ public class Suberb implements SubmarineController {
 		}
 	}
 
-	private void maybeFireTorpedo(SubmarineInput input, SubmarineOutput output, SonarTrack.Estimate track) {
+	private void maybeFireTorpedo(SubmarineInput input, SubmarineOutput output, SonarTrack.Estimate track,
+			boolean anyBearing) {
 		if (input.self().torpedoesRemaining() <= 0) {
 			return;
 		}
@@ -360,21 +515,15 @@ public class Suberb implements SubmarineController {
 		double[] aim = interceptPoint(pos, track);
 		double bearing = bearingTo(pos.x(), pos.y(), aim[0], aim[1]);
 		double headingError = Math.abs(shortestAngleDelta(pose.heading(), bearing));
-		if (headingError > FIRING_ALIGN_RADIANS) {
+		// While evading we accept any bearing: the torpedo turns itself toward its aim point.
+		if (!anyBearing && headingError > FIRING_ALIGN_RADIANS) {
 			return;
 		}
 
 		// Publish the firing solution so it shows up in the 3D viewer and replays.
 		output.publishFiringSolution(new FiringSolution(track.x(), track.y(), track.estimatedHeading(),
 				track.estimatedSpeed(), track.solutionQuality()));
-
-		// Mission data: aim point, then our own heading and speed so the torpedo can avoid us.
-		double targetZ = clampOperatingDepth(lastKnownTargetDepth);
-		double ownSpeed = input.self().velocity().speed();
-		String mission = String.format(Locale.ROOT, "%.1f,%.1f,%.1f,%.4f,%.2f", aim[0], aim[1], targetZ,
-				pose.heading(), Double.isFinite(ownSpeed) ? ownSpeed : 0.0);
-		output.launchTorpedo(new TorpedoLaunchCommand(bearing, 0.0, FUSE_RADIUS, mission));
-		lastTorpedoTick = input.tick();
+		launchAttackTorpedo(input, output, bearing, aim[0], aim[1]);
 		lastLaunchBearing = bearing;
 	}
 
@@ -439,9 +588,14 @@ public class Suberb implements SubmarineController {
 	private double chooseEvadeDepth(Vec3 pos, SonarContact torpedo) {
 		double torpedoDepth = torpedo.estimatedDepth();
 		if (!Double.isFinite(torpedoDepth)) {
-			return clampOperatingDepth(-240.0);
+			return clampOperatingDepth(STEALTH ? pos.z() - 120.0 : -240.0);
 		}
 		double target = torpedoDepth > pos.z() ? pos.z() - 120.0 : pos.z() + 120.0;
+		if (STEALTH) {
+			// Climbing toward the surface made us louder and got us killed shallow: never go above
+			// -150 m, and dive unless the torpedo is clearly below us.
+			target = torpedoDepth < pos.z() - 40.0 ? Math.min(pos.z() + 80.0, -150.0) : pos.z() - 120.0;
+		}
 		return clampOperatingDepth(target);
 	}
 

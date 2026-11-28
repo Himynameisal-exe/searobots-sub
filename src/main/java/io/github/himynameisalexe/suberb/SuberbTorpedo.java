@@ -1,5 +1,6 @@
 package io.github.himynameisalexe.suberb;
 
+import se.hirt.searobots.api.BattleArea;
 import se.hirt.searobots.api.Pose;
 import se.hirt.searobots.api.SonarContact;
 import se.hirt.searobots.api.TerrainMap;
@@ -47,14 +48,31 @@ public class SuberbTorpedo implements TorpedoController {
 	private double parentSpeed;
 	private double secondsSinceLaunch;
 
+	/** Decoy depth: deep enough not to be classified as a surface ship (shallower than -30 m). */
+	private static final double DECOY_DEPTH = -160.0;
+	/** Decoys ping this often so the enemy hears an "active submarine" far away from us. */
+	private static final long DECOY_PING_TICKS = 500; // 10 seconds at 50 Hz
+	private static final double DECOY_BOUNDARY_MARGIN = 700.0;
+
+	private boolean decoy;
+	private double decoyHeading;
+	private double decoyThrottle;
+	private BattleArea battleArea;
+	private long ticks;
+
 	@Override
 	public void onLaunch(TorpedoLaunchContext context) {
 		this.terrain = context.terrain();
+		this.battleArea = context.config() != null ? context.config().battleArea() : null;
 		this.launchPos = context.launchPosition();
 		this.parentHeading = context.launchHeading();
 		this.secondsSinceLaunch = 0.0;
 		String data = context.missionData();
 		if (data == null || data.isBlank()) {
+			return;
+		}
+		if (data.startsWith("DECOY")) {
+			parseDecoy(data);
 			return;
 		}
 		String[] parts = data.split(",");
@@ -85,6 +103,11 @@ public class SuberbTorpedo implements TorpedoController {
 		Pose pose = input.self();
 		Vec3 pos = pose.position();
 		secondsSinceLaunch += input.deltaTimeSeconds();
+		ticks++;
+		if (decoy) {
+			runDecoy(input, output, pose);
+			return;
+		}
 
 		// Keep full throttle so the negatively buoyant torpedo maintains lift and control authority.
 		output.setThrottle(1.0);
@@ -129,6 +152,46 @@ public class SuberbTorpedo implements TorpedoController {
 
 		output.setRudder(rudder);
 		output.setSternPlanes(sternPlanes);
+	}
+
+	// ── Decoy mode ──────────────────────────────────────────────────
+
+	private void parseDecoy(String data) {
+		String[] parts = data.split(",");
+		try {
+			decoyHeading = parts.length > 1 ? Double.parseDouble(parts[1].trim()) : parentHeading;
+			decoyThrottle = parts.length > 2 ? Double.parseDouble(parts[2].trim()) : 0.3;
+		} catch (NumberFormatException e) {
+			decoyHeading = parentHeading;
+			decoyThrottle = 0.3;
+		}
+		if (!Double.isFinite(decoyHeading)) {
+			decoyHeading = 0.0;
+		}
+		decoyThrottle = Double.isFinite(decoyThrottle) ? Math.clamp(decoyThrottle, 0.1, 1.0) : 0.3;
+		decoy = true;
+	}
+
+	/**
+	 * Runs slowly on a fixed course (below the 18 m/s "torpedo" classification threshold, so the
+	 * enemy's sonar takes it for a submarine), turning back from the battle-area edge, and pings
+	 * every few seconds like a hunting submarine would.
+	 */
+	private void runDecoy(TorpedoInput input, TorpedoOutput output, Pose pose) {
+		Vec3 pos = pose.position();
+		output.setThrottle(decoyThrottle);
+		if (battleArea != null && battleArea.distanceToBoundary(pos.x(), pos.y()) < DECOY_BOUNDARY_MARGIN) {
+			decoyHeading = normalizeAngle(Math.atan2(-pos.x(), -pos.y())); // head back toward the centre
+		}
+		if (ticks % DECOY_PING_TICKS == 0 && input.activeSonarCooldownTicks() == 0) {
+			output.activeSonarPing();
+		}
+		double headingError = shortestAngleDelta(pose.heading(), decoyHeading);
+		output.setRudder(Math.clamp(headingError / Math.toRadians(25.0), -1.0, 1.0));
+		double safeDepth = applyTerrainClearance(pos, pose.heading(), DECOY_DEPTH);
+		double desiredPitch = Math.clamp(Math.atan2(safeDepth - pos.z(), 200.0), -Math.toRadians(25.0),
+				Math.toRadians(25.0));
+		output.setSternPlanes(Math.clamp((desiredPitch - pose.pitch()) / Math.toRadians(15.0), -1.0, 1.0));
 	}
 
 	/**

@@ -17,20 +17,31 @@ torpedo is [SuberbTorpedo](src/main/java/io/github/himynameisalexe/suberb/Suberb
   league CPU cap.
 - **Smarter evasion:** only torpedoes heading toward us trigger evasion; we pick the beam side
   that stays inside the battle area and has deep water ahead, and change depth away from the torpedo.
+- **Counter-fire:** when a torpedo comes at us we immediately fire one back along its bearing
+  toward its launcher, then keep pinging and shooting while we evade.
 
 ## Benchmark
 
 66 games per opponent, `--seed 202612`, 30 combat minutes (wins - losses, draws in brackets):
 
-| Opponent | Starter | Suberb |
-|---|---|---|
-| Default | 5 - 8 (20) *(33 games)* | **39 - 0** (27) |
-| Gemini | 0 - 30 (3) *(33 games)* | 3 - 53 (10) |
-| Claude | 2 - 26 (5) *(33 games)* | 18 - 28 (20) |
-| Codex | 4 - 22 (7) *(33 games)* | 27 - 29 (10) |
+| Opponent | Starter *(33 games)* | Suberb v1 | Suberb + counter-fire |
+|---|---|---|---|
+| Default | 5 - 8 (20) | 39 - 0 (27) | 39 - 2 (25) |
+| Gemini | 0 - 30 (3) | 3 - 53 (10) | 2 - 39 (25) |
+| Claude | 2 - 26 (5) | 18 - 28 (20) | **28 - 10** (28) |
+| Codex | 4 - 22 (7) | 27 - 29 (10) | 26 - 16 (24) |
+| **Total** | 11 - 86 (35) | 87 - 110 (67) | **95 - 67** (102) |
 
-Tried and rejected (no gain or worse in the same benchmark): fleeing straight away from
-torpedoes, and a 10 m fuse with closest-approach self-detonation.
+Tried and rejected (no gain or worse in the same benchmark), kept as switches or notes in the code:
+
+- Fleeing straight away from torpedoes.
+- A 10 m fuse with closest-approach self-detonation.
+- `STEALTH`: creeping deep at ~5-7 m/s with rare pings. Fewer losses (77), but many wins became draws.
+- `OPENING_DECOY`: a slow (12.6 m/s, so classified as a submarine), pinging decoy torpedo at the
+  start. Gemini kept tracking the real sub, and the lost torpedo hurt: 35 - 128.
+
+Torpedoes cannot sense or damage other torpedoes in this engine, so there is no hard- or
+soft-kill defence against an incoming torpedo; shooting back at its launcher is the best answer.
 
 ---
 
@@ -158,8 +169,8 @@ decisions in real time:
 
 ## Next Ideas
 
-- **Quieter running:** patrol and pursuit speeds are above the cavitation threshold, so we are
-  heard from far away. Try creeping or drifting with the clutch disengaged.
+- **Quieter running, but still aggressive:** `STEALTH` survives better but rarely kills. Try
+  creeping on patrol but closing fast once we have a firing solution.
 - **Fewer pings:** a 220 dB ping reveals our position to the whole map.
 - **Opening search:** both subs spawn 3.2-5.6 km from the centre. Use the terrain map to ping
   from a spot with line of sight over that ring, then relocate.
