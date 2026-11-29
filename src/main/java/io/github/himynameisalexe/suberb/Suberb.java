@@ -247,6 +247,18 @@ public class Suberb implements SubmarineController {
 	private static final long ZIG_LEG_TICKS = 75 * 50;
 	private static final double ZIG_MIN_RANGE = 2_000.0;
 	/**
+	 * Escape-aware stalk: inside STALK_MAX_RANGE, never point the bow at the enemy. Steer STALK_ANGLE
+	 * off its bearing (switching sides every STALK_LEG_TICKS, which also gives passive ranging a
+	 * bearing rate) and fire from there at any bearing: the torpedo turns itself. Against Fable 5.2
+	 * we were mostly shot while closing head-on: its torpedo then closes at ~35 m/s, our 180-degree
+	 * turn takes ~70 s, and running afterwards is too late. From 60 degrees off, running away is a
+	 * ~120 degree turn. 0 = off.
+	 */
+	private static final double STALK_ANGLE = 0.0;
+	private static final double STALK_MAX_RANGE = 7_000.0;
+	private static final double STALK_MIN_RANGE = 900.0;
+	private static final long STALK_LEG_TICKS = 90 * 50;
+	/**
 	 * The rudder stalls past ~25 degrees: in a test at full speed, rudder 0.6 turned 153 degrees in
 	 * 60 s and full rudder only 97. Every turn (evading, pursuing, avoiding terrain) is capped here.
 	 */
@@ -386,6 +398,7 @@ public class Suberb implements SubmarineController {
 	private int shotPosture = -1;
 	private long scootUntilTick = -1;
 	private double scootHeading;
+	private boolean stalking;
 	private int lastHp = Integer.MIN_VALUE;
 
 	private final List<RunningTorpedo> runningTorpedoes = new ArrayList<>();
@@ -608,6 +621,7 @@ public class Suberb implements SubmarineController {
 		double desiredHeading;
 		double desiredDepth = CRUISE_DEPTH;
 		double throttle;
+		stalking = false; // set again below while pursuing
 
 		if (OUTRUN && tick < outrunUntilTick) {
 			// Straight away at full speed until the torpedo must have run dry; no shots astern.
@@ -663,9 +677,15 @@ public class Suberb implements SubmarineController {
 			wasPursuing = true;
 			output.setStatus("PURSUE" + POSTURE_NAMES[posture]);
 			double directHeading = bearingTo(pos.x(), pos.y(), track.x(), track.y());
-			if (ZIG_ANGLE > 0.0 && Math.hypot(track.x() - pos.x(), track.y() - pos.y()) > ZIG_MIN_RANGE) {
+			double trackRange = Math.hypot(track.x() - pos.x(), track.y() - pos.y());
+			if (ZIG_ANGLE > 0.0 && trackRange > ZIG_MIN_RANGE) {
 				int side = (tick / ZIG_LEG_TICKS) % 2 == 0 ? 1 : -1;
 				directHeading = normalizeAngle(directHeading + side * ZIG_ANGLE);
+			}
+			stalking = STALK_ANGLE > 0.0 && trackRange > STALK_MIN_RANGE && trackRange < STALK_MAX_RANGE;
+			if (stalking) {
+				int side = (tick / STALK_LEG_TICKS) % 2 == 0 ? 1 : -1;
+				directHeading = normalizeAngle(directHeading + side * STALK_ANGLE);
 			}
 			desiredHeading = routeAroundTerrain(pos, directHeading, track.x(), track.y(), tick, output);
 			// Sneaking up deep is quieter; the torpedo handles the depth difference.
@@ -1011,8 +1031,11 @@ public class Suberb implements SubmarineController {
 		double bearing = bearingTo(pos.x(), pos.y(), aim[0], aim[1]);
 		double headingError = Math.abs(shortestAngleDelta(pose.heading(), bearing));
 		// While evading we accept any bearing: the torpedo turns itself toward its aim point.
-		if (!anyBearing && headingError > FIRING_ALIGN_RADIANS) {
+		if (!anyBearing && !stalking && headingError > FIRING_ALIGN_RADIANS) {
 			return;
+		}
+		if (!anyBearing && stalking && headingError > STALK_ANGLE + FIRING_ALIGN_RADIANS) {
+			return; // off our stalking leg: wait for the leg that points the tubes the right way
 		}
 		boolean firstShot = input.self().torpedoesRemaining() >= config.torpedoCount();
 		if (KILL_SHOT_CHECK > 0 && !firstShot && (!anyBearing || KILL_SHOT_CHECK >= 2) && canOutrun(pos, track)) {
