@@ -69,13 +69,16 @@ public class Suberb implements SubmarineController {
 	// Same opponents and seed at the league's 120 combat minutes:
 	//   COUNTER_FIRE                 100 -  86 -  78
 	//   + TERRAIN_GUARD, RUDDER_LIMIT 0.6, torpedo flag R
-	//                                148 -  54 -  62   <- shipped
+	//                                148 -  54 -  62   <- previous release
 	// Against Gemini alone that is still 4 - 45 - 17. Tried on top of it without a clear gain
 	// against Gemini: hunting without pings, quiet speed below cavitation, 5/9/13 m fuses,
-	// outrunning torpedoes (also tracked or pinging), suppressive fire every 60/100 s and the other
-	// torpedo flags.
-	// A long first shot (LONG_SHOT_RANGE 3800) cut losses to Gemini from 44 to 35 on its own but
-	// is not yet tested together with the shipped switches.
+	// outrunning torpedoes (also tracked or pinging, or turning to the beam once a dead-reckoned
+	// torpedo gets close), suppressive fire every 60/100 s, the other torpedo flags, a second
+	// torpedo aimed at Gemini's juke side, and holding fire beyond 2 km against a fleeing target.
+	//
+	// On engine 0.1.4 (the December 2026 league version), same games:
+	//   previous release             136 -  45 -  83   (Gemini  5 - 35 - 26)
+	//   + LONG_SHOT_RANGE 3800       148 -  34 -  82   (Gemini 12 - 26 - 28)   <- shipped
 
 	//
 	// "STEALTH" above means all of: QUIET_PATROL, DEEP_EVADE, PURSUE_DEEP, slow pursuit (0.25),
@@ -172,7 +175,7 @@ public class Suberb implements SubmarineController {
 	 * Shoot first: we usually hear Gemini at ~4.7 km, ~110 s before it fires at ~3.4 km. With a good
 	 * motion solution and nothing of ours in the water, fire from up to this range (0 = off).
 	 */
-	private static final double LONG_SHOT_RANGE = 0.0;
+	private static final double LONG_SHOT_RANGE = 3_800.0;
 	private static final double LONG_SHOT_MIN_QUALITY = 0.5;
 	/**
 	 * Suppressive fire: if none of ours has been launched for SUPPRESS_INTERVAL_TICKS, shoot out to
@@ -393,6 +396,21 @@ public class Suberb implements SubmarineController {
 
 	@Override
 	public void onTick(SubmarineInput input, SubmarineOutput output) {
+		try {
+			decide(input, output);
+		} catch (RuntimeException e) {
+			// The league forfeits a match on any exception. A bug must cost one tick, not the match:
+			// hold a straight, level course and try again next tick.
+			output.setStatus("RECOVER");
+			output.setEngineClutch(true);
+			output.setThrottle(0.5);
+			output.setRudder(0.0);
+			output.setSternPlanes(0.0);
+			output.setBallast(0.5);
+		}
+	}
+
+	private void decide(SubmarineInput input, SubmarineOutput output) {
 		Pose pose = input.self().pose();
 		Vec3 pos = pose.position();
 		long tick = input.tick();
@@ -575,7 +593,8 @@ public class Suberb implements SubmarineController {
 			// Ballast assist: positive buoyancy when we need to climb, damped by our climb rate.
 			double vz = input.self().velocity().linear().z();
 			double depthError = desiredDepth - pos.z();
-			output.setBallast(0.5 + Math.clamp(0.006 * depthError - 0.08 * vz, -0.15, 0.5));
+			double assist = Math.clamp(0.006 * depthError - 0.08 * vz, -0.15, 0.5);
+			output.setBallast(Double.isFinite(assist) ? 0.5 + assist : 0.5);
 		}
 	}
 
@@ -1221,6 +1240,10 @@ public class Suberb implements SubmarineController {
 
 	private double clampOperatingDepth(double depth) {
 		double maxSafeDepth = config != null ? config.ratedDepth() + 40.0 : -360.0;
+		// Math.clamp throws if min > max (or NaN), which would forfeit the match.
+		if (!(maxSafeDepth < MIN_SURFACE_DEPTH)) {
+			maxSafeDepth = MIN_SURFACE_DEPTH;
+		}
 		return Math.clamp(depth, maxSafeDepth, MIN_SURFACE_DEPTH);
 	}
 
@@ -1237,9 +1260,10 @@ public class Suberb implements SubmarineController {
 		double sternPlanes = Math.clamp(pitchError / Math.toRadians(12.0), -1.0, 1.0);
 
 		output.setEngineClutch(true);
-		output.setThrottle(throttle);
-		output.setRudder(rudder);
-		output.setSternPlanes(sternPlanes);
+		// A NaN from a bad estimate must not reach the actuators.
+		output.setThrottle(Double.isFinite(throttle) ? throttle : 0.5);
+		output.setRudder(Double.isFinite(rudder) ? rudder : 0.0);
+		output.setSternPlanes(Double.isFinite(sternPlanes) ? sternPlanes : 0.0);
 		output.setBallast(0.5); // neutral buoyancy; let stern planes control depth cleanly
 	}
 

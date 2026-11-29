@@ -46,10 +46,26 @@ The same 66 games per opponent at the league's 120 combat minutes:
 | Codex | 26 - 20 (20) | **39 - 4** (23) |
 | **Total** | 100 - 86 (78) | **148 - 54** (62) |
 
-Gemini is still the hard one. Its controller does not fire while it evades our torpedoes, fires
-two-torpedo salvos from ~3.4 km and jukes our torpedoes; on top of the shipped switches these did
-not clearly help against it: hunting without pings, quiet speed below cavitation, 5/9/13 m fuses,
-outrunning its torpedoes, and suppressive fire every 60-100 s.
+On engine 0.1.4 (the version the December 2026 league runs), same 66 games per opponent at 120
+combat minutes:
+
+| Opponent | Terrain guard, rudder limits | + long first shot |
+|---|---|---|
+| Default | 43 - 3 (20) | 41 - 3 (22) |
+| Gemini | 5 - 35 (26) | **12 - 26** (28) |
+| Claude | 42 - 1 (23) | **49 - 3** (14) |
+| Codex | 46 - 6 (14) | 46 - 2 (18) |
+| **Total** | 136 - 45 (83) | **148 - 34** (82) |
+
+The long first shot (`LONG_SHOT_RANGE` 3800) fires at Gemini before it fires at us (we usually
+hear it at ~4.7 km; it shoots from ~3.4 km), and Gemini does not fire while it evades.
+
+Gemini is still the hard one. Its controller fires two-torpedo salvos from ~3.4 km, its torpedoes
+hit about 80% of the time, and it jukes ours. These did not clearly help against it: hunting
+without pings, quiet speed below cavitation, 5/9/13 m fuses, outrunning its torpedoes (also
+turning to the beam once a dead-reckoned torpedo gets close), suppressive fire every 60-100 s, a
+second torpedo aimed at its juke side, and holding fire beyond 2 km while it flees (our stern
+chases from there almost always run dry).
 
 Tried and rejected (no gain or worse in the same benchmark), kept as switches or notes in the code:
 
@@ -189,10 +205,9 @@ decisions in real time:
 
 ## Next Ideas
 
-- **Beat Gemini:** a long first shot (`LONG_SHOT_RANGE` 3800) cut losses to it from 44 to 35
-  on its own; test it together with the terrain guard. Its jukes away from our torpedoes are
-  deterministic (76 degrees off the torpedo bearing plus ~100 m depth change), so a second
-  torpedo aimed at the juke side may hit.
+- **Beat Gemini:** our shots hit it mostly while it is slow (aiming or firing) and within
+  ~2.5 km; stern chases after it sprints away from beyond ~2.2 km almost never hit. Getting the
+  first accurate shot off sooner, or closing in while it is busy evading, is the open problem.
 - **Quieter running, but still aggressive:** stealth survives better but rarely kills. Try
   creeping on patrol but closing fast once we have a firing solution.
 - **Fewer pings:** a 220 dB ping reveals our position to the whole map.

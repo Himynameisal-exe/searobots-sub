@@ -28,7 +28,7 @@
     <properties>
         <maven.compiler.release>25</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <searobots.version>0.1.3</searobots.version>
+        <searobots.version>0.1.4</searobots.version>
         <junit.version>5.11.4</junit.version>
 
         <!-- Your SubmarineController entry point (update this once when you rename your class) -->

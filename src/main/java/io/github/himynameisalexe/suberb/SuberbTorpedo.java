@@ -194,6 +194,17 @@ public class SuberbTorpedo implements TorpedoController {
 
 	@Override
 	public void onTick(TorpedoInput input, TorpedoOutput output) {
+		try {
+			steer(input, output);
+		} catch (RuntimeException e) {
+			// An exception would forfeit the parent's match: keep running straight instead.
+			output.setThrottle(1.0);
+			output.setRudder(0.0);
+			output.setSternPlanes(0.0);
+		}
+	}
+
+	private void steer(TorpedoInput input, TorpedoOutput output) {
 		Pose pose = input.self();
 		Vec3 pos = pose.position();
 		double dt = input.deltaTimeSeconds();
@@ -273,8 +284,8 @@ public class SuberbTorpedo implements TorpedoController {
 		double pitchError = desiredPitch - pose.pitch();
 		double sternPlanes = Math.clamp(pitchError / Math.toRadians(15.0), -1.0, 1.0);
 
-		output.setRudder(rudder);
-		output.setSternPlanes(sternPlanes);
+		output.setRudder(Double.isFinite(rudder) ? rudder : 0.0);
+		output.setSternPlanes(Double.isFinite(sternPlanes) ? sternPlanes : 0.0);
 	}
 
 	// ── Target estimate ─────────────────────────────────────────────
