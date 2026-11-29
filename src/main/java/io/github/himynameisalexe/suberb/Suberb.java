@@ -24,6 +24,7 @@ import se.hirt.searobots.api.Waypoint;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Random;
 
 /**
  * Suberb: an autonomous SeaRobots submarine, grown from the SeaRobots starter template.
@@ -186,6 +187,65 @@ public class Suberb implements SubmarineController {
 	private static final long SUPPRESS_INTERVAL_TICKS = 100 * 50;
 	private static final double SUPPRESS_MIN_QUALITY = 0.3;
 	private static final double SUPPRESS_MAX_FIX_AGE_SECONDS = 60.0;
+
+	// ── Adaptive layer (within one match only: the league bans state carried between matches) ──
+	/**
+	 * Attack postures the adaptive layer chooses between. BASE is the attack above. SCOOT turns off
+	 * the line of fire and sprints after each aimed shot, so the enemy's counter-shot and its
+	 * motion solution point at where we were. PRESS holds fire at a fleeing target until it is
+	 * close and pursues at full speed.
+	 */
+	private static final int POSTURE_BASE = 0;
+	private static final int POSTURE_SCOOT = 1;
+	private static final int POSTURE_PRESS = 2;
+	private static final String[] POSTURE_NAMES = {"", " SCOOT", " PRESS"};
+	/**
+	 * -1 = adaptive: start with BASE, and after the first piece of evidence (a shot that hit or
+	 * missed, an enemy torpedo coming at us, damage) pick each new engagement's posture by Thompson
+	 * sampling over what has worked in this match, with old evidence fading out. 0..2 = always
+	 * that posture (for benchmarking one posture on its own).
+	 */
+	private static final int POSTURE_MODE = POSTURE_BASE;
+	/** Whether the adaptive layer may pick SCOOT (on its own SCOOT lost badly to Gemini). */
+	private static final boolean ADAPT_USE_SCOOT = true;
+	private static final double ADAPT_FORGET = 0.85;
+	private static final long ADAPT_MIN_HOLD_TICKS = 60 * 50;
+	private static final long SCOOT_TICKS = 30 * 50;
+	private static final double SCOOT_ANGLE = Math.toRadians(75.0);
+	private static final double PRESS_RANGE = 2_000.0;
+	private static final double PRESS_SLOW_SPEED = 10.0;
+	/**
+	 * Bracket a slow target: our shots at an enemy that is aiming or firing (slow) within ~3 km hit
+	 * 6 of 6 against Gemini, so there a second torpedo follows a few seconds later, aimed beside the
+	 * first. 0 = off.
+	 */
+	private static final double SLOW_SALVO_RANGE = 0.0;
+	private static final double SLOW_SALVO_OFFSET = 180.0;
+	private static final long SLOW_SALVO_DELAY_TICKS = 4 * 50;
+	/**
+	 * Kill-shot check: before an aimed shot (except the first of the match, which keeps the enemy
+	 * busy, and counter-fire), work out whether the target could still outrun the torpedo by
+	 * turning straight away and running flat out; if so, hold fire and keep closing. Against a
+	 * target already fleeing at 15 m/s that allows shots inside ~2 km, matching our record (0 hits in
+	 * 58 stern chases from beyond 2.2 km); one with its bow towards us can be shot from ~3.3 km.
+	 * 0 = off, 1 = aimed shots while pursuing, 2 = also follow-up shots while evading.
+	 */
+	private static final int KILL_SHOT_CHECK = 0;
+	private static final double KILL_SHOT_TURN_RATE = Math.toRadians(2.5); // radians per second
+	private static final double KILL_SHOT_REACTION_SECONDS = 3.0;
+	private static final double KILL_SHOT_FUEL_SECONDS = 226.0; // 240 s of fuel minus spin-up
+	private static final double KILL_SHOT_SUB_ACCEL = 0.2; // m/s^2
+	private static final double KILL_SHOT_MARGIN = 1.1; // the enemy rarely runs perfectly
+	/**
+	 * Zigzag approach: while pursuing beyond ZIG_MIN_RANGE, steer ZIG_ANGLE off the bearing to the
+	 * target and switch sides every ZIG_LEG_TICKS. Pointing straight at a target gives no bearing
+	 * rate, so passive ranging (TMA) cannot converge; legs off the bearing give it one, and a
+	 * zigzagging boat is harder for the enemy's own TMA. Kept under FIRING_ALIGN_RADIANS so shots
+	 * stay possible on either leg. 0 = off.
+	 */
+	private static final double ZIG_ANGLE = 0.0;
+	private static final long ZIG_LEG_TICKS = 75 * 50;
+	private static final double ZIG_MIN_RANGE = 2_000.0;
 	/**
 	 * The rudder stalls past ~25 degrees: in a test at full speed, rudder 0.6 turned 153 degrees in
 	 * 60 s and full rudder only 97. Every turn (evading, pursuing, avoiding terrain) is capped here.
@@ -308,9 +368,25 @@ public class Suberb implements SubmarineController {
 	private double evadeDepth = -240.0;
 	private int evadeSide = -1;
 
-	/** Our torpedoes that may still be running: aim point and the tick by which they should be done. */
-	private record RunningTorpedo(double aimX, double aimY, long untilTick) {
+	/**
+	 * Our torpedoes that may still be running: aim point, the tick by which they should be done, and
+	 * the posture that fired them (-1 = fired while evading, which the adaptive layer ignores).
+	 */
+	private record RunningTorpedo(double aimX, double aimY, long untilTick, int posture) {
 	}
+
+	private int posture;
+	private long postureSinceTick;
+	private boolean adaptEvidence;
+	private boolean rechoosePosture;
+	private boolean wasPursuing;
+	private final double[] postureWins = new double[3];
+	private final double[] postureLosses = new double[3];
+	private Random adaptRandom;
+	private int shotPosture = -1;
+	private long scootUntilTick = -1;
+	private double scootHeading;
+	private int lastHp = Integer.MIN_VALUE;
 
 	private final List<RunningTorpedo> runningTorpedoes = new ArrayList<>();
 	/** Salvo torpedoes still to fire: aim x, aim y, fire tick, offset from the main aim point. */
@@ -375,6 +451,23 @@ public class Suberb implements SubmarineController {
 		this.runningTorpedoes.clear();
 		this.pendingSalvo.clear();
 		this.lastActiveFixTick = Long.MIN_VALUE / 2;
+		// Adaptive layer: everything starts from scratch every match.
+		this.posture = POSTURE_MODE >= 0 ? POSTURE_MODE : POSTURE_BASE;
+		this.postureSinceTick = 0;
+		this.adaptEvidence = false;
+		this.rechoosePosture = false;
+		this.wasPursuing = false;
+		// Priors: BASE has won most of our games, the others have to earn their place.
+		this.postureWins[POSTURE_BASE] = 2.0;
+		this.postureLosses[POSTURE_BASE] = 1.0;
+		this.postureWins[POSTURE_SCOOT] = 1.0;
+		this.postureLosses[POSTURE_SCOOT] = 1.0;
+		this.postureWins[POSTURE_PRESS] = 1.0;
+		this.postureLosses[POSTURE_PRESS] = 1.0;
+		this.adaptRandom = new Random(config.worldSeed() ^ 0x5DEECE66DL);
+		this.shotPosture = -1;
+		this.scootUntilTick = -1;
+		this.lastHp = Integer.MIN_VALUE;
 	}
 
 	@Override
@@ -436,9 +529,20 @@ public class Suberb implements SubmarineController {
 					}
 				}
 				runningTorpedoes.remove(closest);
+				learn(closest.posture(), explosion.submarineHit() ? 2.0 : 0.0, explosion.submarineHit() ? 0.0 : 1.0);
+			}
+		}
+		for (RunningTorpedo r : runningTorpedoes) {
+			if (r.untilTick() <= tick) {
+				learn(r.posture(), 0.0, 1.0); // ran dry or lost: a miss
 			}
 		}
 		runningTorpedoes.removeIf(r -> r.untilTick() <= tick);
+		int hp = input.self().hp();
+		if (lastHp != Integer.MIN_VALUE && hp < lastHp) {
+			learn(posture, 0.0, 1.5); // we got hit in this posture
+		}
+		lastHp = hp;
 		firePendingSalvo(input, output);
 		for (SonarContact c : input.activeSonarReturns()) {
 			if (c.classification() != SonarContact.Classification.TORPEDO && !isProbablyOurDecoy(c, input)) {
@@ -467,6 +571,10 @@ public class Suberb implements SubmarineController {
 		// 3. Pick a high-level behavior: EVADE -> PURSUE -> TRACK -> PATROL.
 		if (torpedoThreat != null) {
 			if (tick >= evadeUntilTick) {
+				if (tick - postureSinceTick > 20 * 50) {
+					learn(posture, 0.0, 0.5); // the enemy got a shot off at us in this posture
+				}
+				scootUntilTick = -1;
 				// New threat: commit to one beam side so we do not flip-flop between them.
 				evadeSide = chooseEvadeSide(pos, pose.heading(), torpedoThreat.bearing());
 				evadeDepth = chooseEvadeDepth(pos, torpedoThreat);
@@ -527,6 +635,7 @@ public class Suberb implements SubmarineController {
 			throttle = EVADE_THROTTLE;
 		} else if (tick < evadeUntilTick) {
 			output.setStatus("EVADE");
+			wasPursuing = false;
 			double goalX = pos.x() + Math.sin(evadeHeading) * 2_000.0;
 			double goalY = pos.y() + Math.cos(evadeHeading) * 2_000.0;
 			desiredHeading = routeAroundTerrain(pos, evadeHeading, goalX, goalY, tick, output);
@@ -539,19 +648,36 @@ public class Suberb implements SubmarineController {
 				}
 				maybeFireTorpedo(input, output, track, true);
 			}
+		} else if (tick < scootUntilTick) {
+			// Shot fired: off the line of fire at full speed, so the answer goes where we were.
+			output.setStatus("SCOOT");
+			double goalX = pos.x() + Math.sin(scootHeading) * 2_000.0;
+			double goalY = pos.y() + Math.cos(scootHeading) * 2_000.0;
+			desiredHeading = routeAroundTerrain(pos, scootHeading, goalX, goalY, tick, output);
+			throttle = EVADE_THROTTLE;
+			wasPursuing = false;
 		} else if (track != null) {
-			output.setStatus("PURSUE");
+			if (!wasPursuing || rechoosePosture) {
+				choosePosture(tick); // a new engagement: pick how to fight it
+			}
+			wasPursuing = true;
+			output.setStatus("PURSUE" + POSTURE_NAMES[posture]);
 			double directHeading = bearingTo(pos.x(), pos.y(), track.x(), track.y());
+			if (ZIG_ANGLE > 0.0 && Math.hypot(track.x() - pos.x(), track.y() - pos.y()) > ZIG_MIN_RANGE) {
+				int side = (tick / ZIG_LEG_TICKS) % 2 == 0 ? 1 : -1;
+				directHeading = normalizeAngle(directHeading + side * ZIG_ANGLE);
+			}
 			desiredHeading = routeAroundTerrain(pos, directHeading, track.x(), track.y(), tick, output);
 			// Sneaking up deep is quieter; the torpedo handles the depth difference.
 			desiredDepth = PURSUE_DEEP ? CRUISE_DEPTH : clampOperatingDepth(lastKnownTargetDepth);
-			throttle = PURSUE_THROTTLE;
+			throttle = posture == POSTURE_PRESS ? EVADE_THROTTLE : PURSUE_THROTTLE;
 
 			// Ping while hunting so we get a crisp range + depth fix.
 			maybeHuntingPing(input, output, track);
 			maybeFireTorpedo(input, output, track, false);
 		} else if (!Double.isNaN(lastTargetBearing)) {
 			// We heard a bearing-only passive contact without a range fix yet: turn toward it and ping.
+			wasPursuing = false;
 			output.setStatus("TRACK");
 			double goalX = pos.x() + Math.sin(lastTargetBearing) * 2_000.0;
 			double goalY = pos.y() + Math.cos(lastTargetBearing) * 2_000.0;
@@ -561,6 +687,7 @@ public class Suberb implements SubmarineController {
 				maybePing(input, output);
 			}
 		} else {
+			wasPursuing = false;
 			output.setStatus("PATROL");
 			detour = List.of();
 			Vec3 waypoint = nextNavigationWaypoint(pos, output);
@@ -754,7 +881,7 @@ public class Suberb implements SubmarineController {
 		// Expect it to be done (exploded or out of fuel) a while after it should reach the aim point.
 		Vec3 pos = pose.position();
 		double runSeconds = Math.min(245.0, Math.hypot(aimX - pos.x(), aimY - pos.y()) / TORPEDO_SPEED_ESTIMATE + 20.0);
-		runningTorpedoes.add(new RunningTorpedo(aimX, aimY, input.tick() + (long) (runSeconds * 50.0)));
+		runningTorpedoes.add(new RunningTorpedo(aimX, aimY, input.tick() + (long) (runSeconds * 50.0), shotPosture));
 	}
 
 	/** True if no running torpedo of ours already covers this aim point (see NEW_INFO_SEPARATION). */
@@ -870,6 +997,11 @@ public class Suberb implements SubmarineController {
 		if (suppress) {
 			maxRange = Math.max(maxRange, SUPPRESS_RANGE);
 		}
+		boolean slowTarget = Double.isFinite(track.estimatedSpeed()) && track.solutionQuality() >= 0.2
+				&& track.estimatedSpeed() < PRESS_SLOW_SPEED;
+		if (posture == POSTURE_PRESS && !anyBearing && !slowTarget) {
+			maxRange = Math.min(maxRange, PRESS_RANGE); // a fleeing target outruns long shots: get closer
+		}
 		if (distance > maxRange || distance < 200.0) {
 			return;
 		}
@@ -882,6 +1014,10 @@ public class Suberb implements SubmarineController {
 		if (!anyBearing && headingError > FIRING_ALIGN_RADIANS) {
 			return;
 		}
+		boolean firstShot = input.self().torpedoesRemaining() >= config.torpedoCount();
+		if (KILL_SHOT_CHECK > 0 && !firstShot && (!anyBearing || KILL_SHOT_CHECK >= 2) && canOutrun(pos, track)) {
+			return; // it would run this one dry: save the torpedo for a shot it cannot escape
+		}
 
 		// Publish the firing solution so it shows up in the 3D viewer and replays.
 		output.publishFiringSolution(new FiringSolution(track.x(), track.y(), track.estimatedHeading(),
@@ -890,11 +1026,115 @@ public class Suberb implements SubmarineController {
 			return; // a running torpedo already covers this, or the shot could come back at us
 		}
 		double[] velocity = targetVelocity(track);
+		shotPosture = anyBearing ? -1 : posture;
 		launchAttackTorpedo(input, output, bearing, aim[0], aim[1], AIMED_GATE_RADIUS, velocity[0], velocity[1],
 				track.x(), track.y());
+		shotPosture = -1;
 		lastLaunchBearing = bearing;
 		if (FIRE_DISCIPLINE) {
 			queueSalvo(pos, aim[0], aim[1], input.tick());
+		}
+		if (SLOW_SALVO_RANGE > 0.0 && slowTarget && distance <= SLOW_SALVO_RANGE && pendingSalvo.isEmpty()
+				&& input.self().torpedoesRemaining() > TORPEDO_RESERVE + 1) {
+			// Beside the first aim point, on the side with more room (a juke goes where there is water).
+			double nx = Math.cos(bearing);
+			double ny = -Math.sin(bearing);
+			double rx = aim[0] + nx * SLOW_SALVO_OFFSET;
+			double ry = aim[1] + ny * SLOW_SALVO_OFFSET;
+			double lx = aim[0] - nx * SLOW_SALVO_OFFSET;
+			double ly = aim[1] - ny * SLOW_SALVO_OFFSET;
+			boolean right = battleArea.distanceToBoundary(rx, ry) >= battleArea.distanceToBoundary(lx, ly);
+			pendingSalvo.add(new double[] {right ? rx : lx, right ? ry : ly, input.tick() + SLOW_SALVO_DELAY_TICKS,
+					SLOW_SALVO_OFFSET});
+		}
+		if (posture == POSTURE_SCOOT && !anyBearing) {
+			// Turn off the line of fire, to the side with more room.
+			double right = normalizeAngle(bearing + SCOOT_ANGLE);
+			double left = normalizeAngle(bearing - SCOOT_ANGLE);
+			double rx = pos.x() + Math.sin(right) * 1_500.0;
+			double ry = pos.y() + Math.cos(right) * 1_500.0;
+			double lx = pos.x() + Math.sin(left) * 1_500.0;
+			double ly = pos.y() + Math.cos(left) * 1_500.0;
+			scootHeading = battleArea.distanceToBoundary(rx, ry) >= battleArea.distanceToBoundary(lx, ly) ? right : left;
+			scootUntilTick = input.tick() + SCOOT_TICKS;
+		}
+	}
+
+	/**
+	 * Could the target outrun a torpedo fired from {@code pos} now? Worst case for us: it reacts
+	 * after a few seconds, turns straight away from us at the sub's turn rate and runs at full
+	 * speed until the torpedo's fuel is gone.
+	 */
+	private boolean canOutrun(Vec3 pos, SonarTrack.Estimate track) {
+		double d = Math.hypot(track.x() - pos.x(), track.y() - pos.y());
+		double vMax = config.maxSubSpeed() > 0.0 ? config.maxSubSpeed() : 15.0;
+		double v = Double.isFinite(track.estimatedSpeed()) ? Math.clamp(track.estimatedSpeed(), 0.0, vMax) : 0.0;
+		double away = bearingTo(pos.x(), pos.y(), track.x(), track.y());
+		double heading = track.estimatedHeading();
+		double turn = Double.isFinite(heading) && v > 1.0 ? Math.abs(shortestAngleDelta(heading, away)) : Math.PI / 2.0;
+		double turnSeconds = turn / KILL_SHOT_TURN_RATE;
+		double react = KILL_SHOT_REACTION_SECONDS;
+		// Radial gain while reacting, then while turning (mean of cos over the turn), then running.
+		double gainReact = v * react * Math.cos(turn);
+		double gainTurn = v * turnSeconds * (turn > 1e-6 ? Math.sin(turn) / turn : 1.0);
+		double runSeconds = Math.max(0.0, KILL_SHOT_FUEL_SECONDS - react - turnSeconds);
+		double accelLoss = Math.min((vMax - v) * (vMax - v) / (2.0 * KILL_SHOT_SUB_ACCEL), vMax * runSeconds);
+		double targetRange = d + gainReact + gainTurn + vMax * runSeconds - accelLoss;
+		double torpedoRange = TORPEDO_SPEED_ESTIMATE * KILL_SHOT_FUEL_SECONDS * KILL_SHOT_MARGIN;
+		return !(targetRange <= torpedoRange); // NaN counts as "can escape": no shot on a bad estimate
+	}
+
+	// ── Adaptive layer ───────────────────────────────────────────────
+
+	/** Adds evidence for a posture (ignored for shots fired while evading), fading out older evidence. */
+	private void learn(int which, double wins, double losses) {
+		if (which < 0 || which >= postureWins.length || (wins == 0.0 && losses == 0.0)) {
+			return;
+		}
+		for (int i = 0; i < postureWins.length; i++) {
+			// Fade towards a weak prior, so that one early result does not decide the whole match.
+			postureWins[i] = 1.0 + (postureWins[i] - 1.0) * ADAPT_FORGET;
+			postureLosses[i] = 1.0 + (postureLosses[i] - 1.0) * ADAPT_FORGET;
+		}
+		postureWins[which] += wins;
+		postureLosses[which] += losses;
+		adaptEvidence = true;
+		rechoosePosture = true;
+	}
+
+	/**
+	 * Thompson sampling: draw a plausible success rate for each posture from what we have seen
+	 * (Beta(wins, losses), approximated by a normal draw) and take the best draw. Uncertain postures
+	 * still get tried now and then; a posture that keeps failing fades out.
+	 */
+	private void choosePosture(long tick) {
+		rechoosePosture = false;
+		if (POSTURE_MODE >= 0 || !adaptEvidence) {
+			return;
+		}
+		if (tick - postureSinceTick < ADAPT_MIN_HOLD_TICKS && wasPursuing) {
+			rechoosePosture = true; // mid-engagement: give the current posture a fair chance first
+			return;
+		}
+		int best = posture;
+		double bestDraw = Double.NEGATIVE_INFINITY;
+		for (int i = 0; i < postureWins.length; i++) {
+			if (i == POSTURE_SCOOT && !ADAPT_USE_SCOOT) {
+				continue;
+			}
+			double a = postureWins[i];
+			double b = postureLosses[i];
+			double mean = a / (a + b);
+			double sd = Math.sqrt(a * b / ((a + b) * (a + b) * (a + b + 1.0)));
+			double draw = mean + sd * adaptRandom.nextGaussian();
+			if (draw > bestDraw) {
+				bestDraw = draw;
+				best = i;
+			}
+		}
+		if (best != posture) {
+			posture = best;
+			postureSinceTick = tick;
 		}
 	}
 

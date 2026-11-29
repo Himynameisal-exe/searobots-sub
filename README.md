@@ -79,6 +79,38 @@ Tried and rejected (no gain or worse in the same benchmark), kept as switches or
 Torpedoes cannot sense or damage other torpedoes in this engine, so there is no hard- or
 soft-kill defence against an incoming torpedo; shooting back at its launcher is the best answer.
 
+### Against the December 2026 AI League subs
+
+The AI League's subs (BSD-3, pinned commits from `searobots-league/ai-league/2026/12/entries`)
+are far stronger than the house bots. The release against each, 34 games, engine 0.1.4:
+
+| Opponent | Release | Opponent | Release |
+|---|---|---|---|
+| Fable 5.2 | 1 - 30 (3) | Sol 6.1 | 5 - 7 (22) |
+| Gemini Carbon 4 | 8 - 24 (2) | Terra 6.1 | 22 - 3 (9) |
+| Opus 5.5 | 7 - 19 (8) | Sonnet 5.5 | 26 - 3 (5) |
+| Gemini Neon 4 | 6 - 17 (11) | Haiku 5.5 | 28 - 1 (5) |
+| Gemini Argon 4 | 10 - 15 (9) | Astra 6.2 Carousel | 32 - 1 (1) |
+| | | Starter Sub | 30 - 2 (2) |
+
+Switches added for them, all off by default (the release behaves exactly as before), with their
+paired result against the release over the four house bots and the eleven AI League subs:
+
+- `POSTURE_MODE` -1: an in-match adaptive layer. It starts as the release, then picks each new
+  engagement's posture (BASE, SCOOT = turn off the line of fire after a shot, PRESS = hold fire on
+  a fleeing target until close) by Thompson sampling over this match's evidence (hits, misses,
+  enemy shots, damage), with old evidence fading out. Nothing is carried between matches: the
+  league bans that. +23 points over 638 games (z 1.3): better against the house bots, neutral
+  against the AI League.
+- `KILL_SHOT_CHECK` 2: before an aimed shot (except the first), check whether the target could
+  turn away and outrun the torpedo; if so, hold fire. +11 points over 638 games (z 0.6), clearly
+  better only against Gemini Carbon 4 (+16, z 2.5).
+- `SLOW_SALVO_RANGE`: a second, offset torpedo at a slow target. Neutral against Gemini.
+- `PURSUE_PING` 1/2 (fewer or no pings while hunting): better against Fable and Gemini Carbon,
+  much worse against Gemini Argon, Neon and Sol, which find us anyway and we lose our range.
+- `ZIG_ANGLE` 30 degrees (zigzag approach for passive ranging): better against Fable, worse
+  against Gemini Carbon, Neon and Argon.
+
 ---
 
 ## Quick Start
@@ -205,6 +237,15 @@ decisions in real time:
 
 ## Next Ideas
 
+- **Beat the strong AI subs:** Fable 5.2 wins most games with its first salvo inside 5-10
+  minutes. It treats a boat that pings often as a hunter that does not run, and then fires any
+  straight shot that arrives within ~185 s; it plans its own escape before every approach. What
+  should work in this engine (every m/s costs 2 dB of our noise and 2 dB of our hearing, and
+  anything in the listener's baffles is 20 dB quieter): get range passively from lead/lag legs
+  instead of pinging, sprint and drift, approach a running enemy from its baffles and fire
+  inside ~1.5 km, and fire only shots the target cannot outrun. Each of these should be chosen
+  in-match from the enemy's behaviour, since every fixed version helped against some subs and
+  hurt against others.
 - **Beat Gemini:** our shots hit it mostly while it is slow (aiming or firing) and within
   ~2.5 km; stern chases after it sprints away from beyond ~2.2 km almost never hit. Getting the
   first accurate shot off sooner, or closing in while it is busy evading, is the open problem.
