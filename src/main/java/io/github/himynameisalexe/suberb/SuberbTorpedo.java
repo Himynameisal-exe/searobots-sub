@@ -14,14 +14,26 @@ import se.hirt.searobots.api.Vec3;
  * Suberb's autonomous torpedo controller.
  * <p>
  * After launch, a torpedo has no communication link to its parent submarine and no friend-or-foe
- * identification (FFI). This controller:
- * <ol>
- * <li>Reads the aim point {@code x,y,z} and, optionally, the parent's heading and speed at launch
- * from {@code missionData}.</li>
- * <li>Runs toward the aim point at full throttle while clearing terrain.</li>
- * <li>Turns on active sonar once within acquisition range and homes on the return closest to the
- * expected target, ignoring returns that are probably its own parent submarine.</li>
- * </ol>
+ * identification (FFI). Everything it knows comes from {@code missionData}:
+ * {@code x,y,z[,parentHeading,parentSpeed[,flags,targetVx,targetVy,gateRadius[,fixX,fixY]]]}, where the
+ * parent heading and speed are where the submarine <i>plans</i> to go, fixX,fixY is the target's last
+ * fixed position (the aim point already includes the lead), and {@code flags} switch on the
+ * improved behaviours (each benchmarked separately):
+ * <ul>
+ * <li>{@code L} lead: aim at the intercept point using the target's estimated velocity, refined
+ * from successive sonar fixes, instead of chasing its last position.</li>
+ * <li>{@code P} passive: steer on passive sonar bearings between pings (the torpedo hears a
+ * submarine at 1-2 km even at full speed).</li>
+ * <li>{@code G} gate: only accept contacts near where the target can be, so a torpedo that missed
+ * cannot wander off and lock onto us.</li>
+ * <li>{@code S} search: after arriving without a target, circle the predicted target position.</li>
+ * <li>{@code D} self-destruct when lost for long or nearly out of fuel, well clear of the parent.</li>
+ * <li>{@code F} wider parent bubble (6 m/s growth instead of 2.5).</li>
+ * <li>{@code R} rudder limit 0.7: the torpedo's rudder stalls past 30 degrees, and 0.7 turns ~37%
+ * faster than full rudder.</li>
+ * </ul>
+ * Without flags it behaves like the original: run at the aim point, ping within 1.6 km, home on
+ * the return closest to the expected target, ignoring returns that are probably the parent.
  */
 public class SuberbTorpedo implements TorpedoController {
 
@@ -33,8 +45,19 @@ public class SuberbTorpedo implements TorpedoController {
 	private static final double PARENT_SAFE_RADIUS = 350.0;
 	/** ...and that bubble grows over time, because the parent may have changed course. */
 	private static final double PARENT_UNCERTAINTY_GROWTH = 2.5; // metres per second
+	private static final double PARENT_UNCERTAINTY_GROWTH_WIDE = 6.0;
 	/** Returns behind us are only trusted when well clear of the parent bubble. */
 	private static final double REAR_CONE_RADIANS = Math.toRadians(110.0);
+
+	private static final double TORPEDO_SPEED = 22.0;
+	private static final double MAX_TARGET_SPEED = 16.0;
+	private static final double MAX_LEAD_METERS = 700.0;
+	/** Gate: how fast the area the target can be in grows while we have no fix. */
+	private static final double GATE_GROWTH = 8.0; // metres per second
+	private static final double GATE_MAX = 2_500.0;
+	private static final double SEARCH_RADIUS = 400.0;
+	private static final double SELF_DESTRUCT_LOST_SECONDS = 45.0;
+	private static final double SELF_DESTRUCT_PARENT_CLEARANCE = 600.0;
 
 	private TerrainMap terrain;
 	private double targetX;
@@ -42,7 +65,31 @@ public class SuberbTorpedo implements TorpedoController {
 	private double targetZ = -150.0;
 	private boolean hasTarget;
 
-	// Dead-reckoned parent submarine (where we were launched from, and how it was moving).
+	// Target motion estimate (flags L/P/G/S).
+	private double targetVx = Double.NaN;
+	private double targetVy = Double.NaN;
+	private double lastFixX = Double.NaN;
+	private double lastFixY = Double.NaN;
+	private double lastFixTime = Double.NaN;
+	private double gateRadius = 800.0;
+	private boolean haveBaseFix;
+	private double baseFixX;
+	private double baseFixY;
+	private double baseFixTime;
+	private double secondsWithoutFix;
+	private double searchAngle;
+	private boolean arrivedWithoutTarget;
+
+	private boolean leadFlag;
+	private boolean passiveFlag;
+	private boolean gateFlag;
+	private boolean searchFlag;
+	private boolean destructFlag;
+	private double parentGrowth = PARENT_UNCERTAINTY_GROWTH;
+	private double rudderLimit = 1.0;
+	private static final double RUDDER_LIMIT_FLAG_R = 0.7;
+
+	// Dead-reckoned parent submarine (where we were launched from, and how it planned to move).
 	private Vec3 launchPos;
 	private double parentHeading = Double.NaN;
 	private double parentSpeed;
@@ -84,6 +131,15 @@ public class SuberbTorpedo implements TorpedoController {
 					targetZ = Double.parseDouble(parts[2].trim());
 				}
 				hasTarget = Double.isFinite(targetX) && Double.isFinite(targetY) && Double.isFinite(targetZ);
+			} catch (NumberFormatException ignored) {
+				hasTarget = false;
+			}
+			// The aim point is where the target is expected to be at the start.
+			lastFixX = targetX;
+			lastFixY = targetY;
+			lastFixTime = 0.0;
+			// Optional fields: a bad one must not cost us the aim point.
+			try {
 				if (parts.length >= 5) {
 					double h = Double.parseDouble(parts[3].trim());
 					double s = Double.parseDouble(parts[4].trim());
@@ -92,8 +148,46 @@ public class SuberbTorpedo implements TorpedoController {
 						parentSpeed = Math.max(0.0, s);
 					}
 				}
+				if (parts.length >= 6) {
+					String flags = parts[5].trim();
+					leadFlag = flags.indexOf('L') >= 0;
+					passiveFlag = flags.indexOf('P') >= 0;
+					gateFlag = flags.indexOf('G') >= 0;
+					searchFlag = flags.indexOf('S') >= 0;
+					destructFlag = flags.indexOf('D') >= 0;
+					if (flags.indexOf('F') >= 0) {
+						parentGrowth = PARENT_UNCERTAINTY_GROWTH_WIDE;
+					}
+					if (flags.indexOf('R') >= 0) {
+						rudderLimit = RUDDER_LIMIT_FLAG_R;
+					}
+				}
+				if (parts.length >= 8) {
+					double vx = Double.parseDouble(parts[6].trim());
+					double vy = Double.parseDouble(parts[7].trim());
+					if (Double.isFinite(vx) && Double.isFinite(vy) && Math.hypot(vx, vy) <= MAX_TARGET_SPEED) {
+						targetVx = vx;
+						targetVy = vy;
+					}
+				}
+				if (parts.length >= 9) {
+					double g = Double.parseDouble(parts[8].trim());
+					if (Double.isFinite(g) && g > 0) {
+						gateRadius = g;
+					}
+				}
+				if (parts.length >= 11) {
+					// The aim point is already led by the sub. Predict from where the target is
+					// now, or the lead would be applied twice.
+					double fx = Double.parseDouble(parts[9].trim());
+					double fy = Double.parseDouble(parts[10].trim());
+					if (Double.isFinite(fx) && Double.isFinite(fy) && Double.isFinite(targetVx) && Double.isFinite(targetVy)) {
+						lastFixX = fx;
+						lastFixY = fy;
+					}
+				}
 			} catch (NumberFormatException ignored) {
-				hasTarget = false;
+				// keep what parsed so far
 			}
 		}
 	}
@@ -102,7 +196,8 @@ public class SuberbTorpedo implements TorpedoController {
 	public void onTick(TorpedoInput input, TorpedoOutput output) {
 		Pose pose = input.self();
 		Vec3 pos = pose.position();
-		secondsSinceLaunch += input.deltaTimeSeconds();
+		double dt = input.deltaTimeSeconds();
+		secondsSinceLaunch += dt;
 		ticks++;
 		if (decoy) {
 			runDecoy(input, output, pose);
@@ -115,16 +210,21 @@ public class SuberbTorpedo implements TorpedoController {
 		// 1. Update our aim point if we got a believable active sonar return this tick.
 		double[] hit = findBestActiveReturn(input, pose);
 		if (hit != null) {
-			targetX = hit[0];
-			targetY = hit[1];
+			acceptFix(hit[0], hit[1]);
 			if (Double.isFinite(hit[2])) {
 				targetZ = hit[2];
 			}
 			hasTarget = true;
+		} else {
+			secondsWithoutFix += dt;
+			if (passiveFlag && hasTarget) {
+				steerEstimateOnPassiveBearing(input, pose);
+			}
 		}
 
 		// 2. Ping with active sonar once near the target area (or if we have no target yet).
-		double distToTarget = hasTarget ? Math.hypot(targetX - pos.x(), targetY - pos.y()) : 0.0;
+		double[] predicted = predictedTarget();
+		double distToTarget = hasTarget ? Math.hypot(predicted[0] - pos.x(), predicted[1] - pos.y()) : 0.0;
 		if (input.activeSonarCooldownTicks() == 0 && (!hasTarget || distToTarget < ACQUISITION_RANGE_METERS)) {
 			output.activeSonarPing();
 		}
@@ -135,23 +235,152 @@ public class SuberbTorpedo implements TorpedoController {
 			return;
 		}
 
-		// 3. Publish our current aim point for the 3D viewer and replays.
-		output.publishTarget(targetX, targetY, targetZ);
+		// 3. Lost: circle where the target should be, or blow ourselves up well away from the parent.
+		double aimX = predicted[0];
+		double aimY = predicted[1];
+		if ((searchFlag || destructFlag) && secondsWithoutFix > 8.0 && distToTarget < 250.0) {
+			arrivedWithoutTarget = true;
+		}
+		if (destructFlag && safeToSelfDestruct(pos)
+				&& ((arrivedWithoutTarget && secondsWithoutFix > SELF_DESTRUCT_LOST_SECONDS) || input.fuelRemaining() < 2.0)) {
+			output.detonate();
+			return;
+		}
+		if (searchFlag && arrivedWithoutTarget && secondsWithoutFix > 8.0) {
+			searchAngle += dt * TORPEDO_SPEED / SEARCH_RADIUS;
+			aimX = predicted[0] + Math.sin(searchAngle) * SEARCH_RADIUS;
+			aimY = predicted[1] + Math.cos(searchAngle) * SEARCH_RADIUS;
+		} else if (leadFlag) {
+			double[] lead = interceptPoint(pos, predicted, Double.isFinite(targetVx) ? targetVx : 0.0,
+					Double.isFinite(targetVy) ? targetVy : 0.0);
+			aimX = lead[0];
+			aimY = lead[1];
+		}
 
-		// 4. Steer toward the target while staying above the sea floor and below the surface.
-		double desiredHeading = normalizeAngle(Math.atan2(targetX - pos.x(), targetY - pos.y()));
+		// 4. Publish our current aim point for the 3D viewer and replays.
+		output.publishTarget(aimX, aimY, targetZ);
+
+		// 5. Steer toward the aim point while staying above the sea floor and below the surface.
+		double desiredHeading = normalizeAngle(Math.atan2(aimX - pos.x(), aimY - pos.y()));
 		double headingError = shortestAngleDelta(pose.heading(), desiredHeading);
-		double rudder = Math.clamp(headingError / Math.toRadians(25.0), -1.0, 1.0);
+		double rudder = Math.clamp(headingError / Math.toRadians(25.0), -rudderLimit, rudderLimit);
 
+		double aimDist = Math.hypot(aimX - pos.x(), aimY - pos.y());
 		double safeDepth = applyTerrainClearance(pos, pose.heading(), targetZ);
 		double depthError = safeDepth - pos.z();
-		double desiredPitch = Math.clamp(Math.atan2(depthError, Math.max(distToTarget, 60.0)), -Math.toRadians(35.0),
+		double desiredPitch = Math.clamp(Math.atan2(depthError, Math.max(aimDist, 60.0)), -Math.toRadians(35.0),
 				Math.toRadians(35.0));
 		double pitchError = desiredPitch - pose.pitch();
 		double sternPlanes = Math.clamp(pitchError / Math.toRadians(15.0), -1.0, 1.0);
 
 		output.setRudder(rudder);
 		output.setSternPlanes(sternPlanes);
+	}
+
+	// ── Target estimate ─────────────────────────────────────────────
+
+	/** Where the target should be now: last fix moved along its estimated velocity. */
+	private double[] predictedTarget() {
+		if (!(leadFlag || gateFlag || searchFlag) || !Double.isFinite(lastFixTime)) {
+			return new double[] {targetX, targetY};
+		}
+		double age = secondsSinceLaunch - lastFixTime;
+		double vx = Double.isFinite(targetVx) ? targetVx : 0.0;
+		double vy = Double.isFinite(targetVy) ? targetVy : 0.0;
+		return new double[] {lastFixX + vx * age, lastFixY + vy * age};
+	}
+
+	private void acceptFix(double x, double y) {
+		double now = secondsSinceLaunch;
+		// Velocity from fixes at least 3 s apart: single fixes are tens of metres off.
+		double baseAge = now - baseFixTime;
+		if (haveBaseFix && baseAge >= 3.0 && baseAge <= 12.0) {
+			double vx = (x - baseFixX) / baseAge;
+			double vy = (y - baseFixY) / baseAge;
+			double speed = Math.hypot(vx, vy);
+			if (speed > MAX_TARGET_SPEED) {
+				vx *= MAX_TARGET_SPEED / speed;
+				vy *= MAX_TARGET_SPEED / speed;
+			}
+			targetVx = Double.isFinite(targetVx) ? 0.5 * targetVx + 0.5 * vx : vx;
+			targetVy = Double.isFinite(targetVy) ? 0.5 * targetVy + 0.5 * vy : vy;
+		}
+		if (!haveBaseFix || baseAge >= 3.0) {
+			baseFixX = x;
+			baseFixY = y;
+			baseFixTime = now;
+			haveBaseFix = true;
+		}
+		lastFixX = x;
+		lastFixY = y;
+		lastFixTime = now;
+		targetX = x;
+		targetY = y;
+		secondsWithoutFix = 0.0;
+		arrivedWithoutTarget = false;
+	}
+
+	/** Moves the predicted target onto the passive bearing that best matches it, keeping the range. */
+	private void steerEstimateOnPassiveBearing(TorpedoInput input, Pose pose) {
+		Vec3 pos = pose.position();
+		double[] predicted = predictedTarget();
+		double range = Math.hypot(predicted[0] - pos.x(), predicted[1] - pos.y());
+		if (range < 50.0) {
+			return;
+		}
+		double expectedBearing = Math.atan2(predicted[0] - pos.x(), predicted[1] - pos.y());
+		double window = Math.clamp(Math.atan2(currentGate(), range), Math.toRadians(8.0), Math.toRadians(40.0));
+		SonarContact best = null;
+		double bestError = window;
+		for (SonarContact c : input.sonarContacts()) {
+			if (c.isActive() || c.classification() == SonarContact.Classification.TORPEDO) {
+				continue;
+			}
+			double error = Math.abs(shortestAngleDelta(expectedBearing, c.bearing()));
+			if (error < bestError) {
+				double x = pos.x() + Math.sin(c.bearing()) * range;
+				double y = pos.y() + Math.cos(c.bearing()) * range;
+				if (!isProbablyParent(x, y, pose, c.bearing())) {
+					bestError = error;
+					best = c;
+				}
+			}
+		}
+		if (best == null) {
+			return;
+		}
+		double x = pos.x() + Math.sin(best.bearing()) * range;
+		double y = pos.y() + Math.cos(best.bearing()) * range;
+		// Nudge the last fix so that the prediction lines up with the bearing.
+		lastFixX += 0.3 * (x - predicted[0]);
+		lastFixY += 0.3 * (y - predicted[1]);
+	}
+
+	private double currentGate() {
+		return Math.min(GATE_MAX, gateRadius + GATE_GROWTH * secondsWithoutFix);
+	}
+
+	/** Where to aim so we meet a target at {@code predicted} moving with {@code (vx, vy)}. */
+	private static double[] interceptPoint(Vec3 from, double[] predicted, double vx, double vy) {
+		double ax = predicted[0];
+		double ay = predicted[1];
+		for (int i = 0; i < 4; i++) {
+			double t = Math.hypot(ax - from.x(), ay - from.y()) / TORPEDO_SPEED;
+			ax = predicted[0] + vx * t;
+			ay = predicted[1] + vy * t;
+		}
+		double lead = Math.hypot(ax - predicted[0], ay - predicted[1]);
+		if (lead > MAX_LEAD_METERS) {
+			double s = MAX_LEAD_METERS / lead;
+			ax = predicted[0] + (ax - predicted[0]) * s;
+			ay = predicted[1] + (ay - predicted[1]) * s;
+		}
+		return new double[] {ax, ay};
+	}
+
+	private boolean safeToSelfDestruct(Vec3 pos) {
+		double bubble = PARENT_SAFE_RADIUS + parentGrowth * secondsSinceLaunch;
+		return distanceToParent(pos.x(), pos.y()) > Math.max(SELF_DESTRUCT_PARENT_CLEARANCE, 0.5 * bubble);
 	}
 
 	// ── Decoy mode ──────────────────────────────────────────────────
@@ -196,10 +425,13 @@ public class SuberbTorpedo implements TorpedoController {
 
 	/**
 	 * Picks the active return closest to where we expect the target, skipping returns that are
-	 * probably our own parent submarine. Returns {@code {x, y, depth}} or {@code null}.
+	 * probably our own parent submarine (and, with the gate flag, returns too far from where the
+	 * target can be). Returns {@code {x, y, depth}} or {@code null}.
 	 */
 	private double[] findBestActiveReturn(TorpedoInput input, Pose pose) {
 		Vec3 pos = pose.position();
+		double[] predicted = predictedTarget();
+		double gate = currentGate();
 		double[] best = null;
 		double bestScore = Double.POSITIVE_INFINITY;
 		for (SonarContact c : input.activeSonarReturns()) {
@@ -211,8 +443,12 @@ public class SuberbTorpedo implements TorpedoController {
 			if (isProbablyParent(x, y, pose, c.bearing())) {
 				continue;
 			}
+			double fromExpected = Math.hypot(x - predicted[0], y - predicted[1]);
+			if (gateFlag && hasTarget && fromExpected > gate) {
+				continue;
+			}
 			// Closest to the expected target wins; with no expectation, the strongest echo wins.
-			double score = hasTarget ? Math.hypot(x - targetX, y - targetY) : -c.signalExcess();
+			double score = hasTarget ? fromExpected : -c.signalExcess();
 			if (score < bestScore) {
 				bestScore = score;
 				best = new double[] {x, y, c.estimatedDepth()};
@@ -236,7 +472,7 @@ public class SuberbTorpedo implements TorpedoController {
 			return false;
 		}
 		double distanceToParent = distanceToParent(x, y);
-		double bubble = PARENT_SAFE_RADIUS + PARENT_UNCERTAINTY_GROWTH * secondsSinceLaunch;
+		double bubble = PARENT_SAFE_RADIUS + parentGrowth * secondsSinceLaunch;
 		if (distanceToParent < bubble) {
 			return true;
 		}

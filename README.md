@@ -19,6 +19,10 @@ torpedo is [SuberbTorpedo](src/main/java/io/github/himynameisalexe/suberb/Suberb
   that stays inside the battle area and has deep water ahead, and change depth away from the torpedo.
 - **Counter-fire:** when a torpedo comes at us we immediately fire one back along its bearing
   toward its launcher, then keep pinging and shooting while we evade.
+- **Terrain guard:** looks ahead by time (we climb only ~1-2 m/s), turns to the nearest heading
+  whose whole turn is clear of shoals, never outward near the arena edge, and uses ballast to climb.
+- **Rudder limits:** the sub's rudder stalls past ~25 degrees, so turns use at most 0.6 rudder
+  (153 instead of 97 degrees in 60 s at full speed); torpedoes use 0.7 (flag `R`).
 
 ## Benchmark
 
@@ -32,11 +36,27 @@ torpedo is [SuberbTorpedo](src/main/java/io/github/himynameisalexe/suberb/Suberb
 | Codex | 4 - 22 (7) | 27 - 29 (10) | 26 - 16 (24) |
 | **Total** | 11 - 86 (35) | 87 - 110 (67) | **95 - 67** (102) |
 
+The same 66 games per opponent at the league's 120 combat minutes:
+
+| Opponent | Suberb + counter-fire | + terrain guard, rudder limits |
+|---|---|---|
+| Default | 43 - 11 (12) | **57 - 3** (6) |
+| Gemini | 2 - 44 (20) | 4 - 45 (17) |
+| Claude | 29 - 11 (26) | **48 - 2** (16) |
+| Codex | 26 - 20 (20) | **39 - 4** (23) |
+| **Total** | 100 - 86 (78) | **148 - 54** (62) |
+
+Gemini is still the hard one. Its controller does not fire while it evades our torpedoes, fires
+two-torpedo salvos from ~3.4 km and jukes our torpedoes; on top of the shipped switches these did
+not clearly help against it: hunting without pings, quiet speed below cavitation, 5/9/13 m fuses,
+outrunning its torpedoes, and suppressive fire every 60-100 s.
+
 Tried and rejected (no gain or worse in the same benchmark), kept as switches or notes in the code:
 
 - Fleeing straight away from torpedoes.
 - A 10 m fuse with closest-approach self-detonation.
-- `STEALTH`: creeping deep at ~5-7 m/s with rare pings. Fewer losses (77), but many wins became draws.
+- Stealth (`QUIET_PATROL`, `DEEP_EVADE`, `PURSUE_DEEP`, slow pursuit, rare pings): creeping deep
+  at ~5-7 m/s. Fewer losses (77), but many wins became draws.
 - `OPENING_DECOY`: a slow (12.6 m/s, so classified as a submarine), pinging decoy torpedo at the
   start. Gemini kept tracking the real sub, and the lost torpedo hurt: 35 - 128.
 
@@ -169,7 +189,11 @@ decisions in real time:
 
 ## Next Ideas
 
-- **Quieter running, but still aggressive:** `STEALTH` survives better but rarely kills. Try
+- **Beat Gemini:** a long first shot (`LONG_SHOT_RANGE` 3800) cut losses to it from 44 to 35
+  on its own; test it together with the terrain guard. Its jukes away from our torpedoes are
+  deterministic (76 degrees off the torpedo bearing plus ~100 m depth change), so a second
+  torpedo aimed at the juke side may hit.
+- **Quieter running, but still aggressive:** stealth survives better but rarely kills. Try
   creeping on patrol but closing fast once we have a firing solution.
 - **Fewer pings:** a 220 dB ping reveals our position to the whole map.
 - **Opening search:** both subs spawn 3.2-5.6 km from the centre. Use the terrain map to ping
